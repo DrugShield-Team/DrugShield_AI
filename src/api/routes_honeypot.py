@@ -30,8 +30,13 @@ from src.osint_triangulation.ip_geolocation import (
     generate_device_fingerprint,
 )
 from src.cases.police_router import (
+    BENGALURU_PRECINCTS,
     POLICE_PRECINCTS,
+    bengaluru_precinct_for_locality,
+    get_bengaluru_locality,
     get_precinct_by_id,
+    nearest_bengaluru_locality,
+    next_bengaluru_scenario_locality,
     normalize_precinct_id,
     route_to_nearest_precinct,
 )
@@ -41,6 +46,66 @@ from src.security.auth import Principal, principal_from_token, require_roles
 logger = logging.getLogger("DrugShield.HoneypotRoutes")
 
 router = APIRouter(tags=["Simulation Scenarios"])
+
+
+def _tracking_case_context(tracking_token: str) -> Dict[str, Any]:
+    """Resolve the honeypot token to its originating conversation and flagged turns."""
+    context: Dict[str, Any] = {}
+    try:
+        from src.ingestion.smart_honeypot_bot import buyer_bot
+        session = next((item for item in buyer_bot.sessions.values() if item.get("token") == tracking_token), {})
+        keys = (
+            "conversation_id", "channel", "target_sender_id", "target_sender_name",
+            "recipient_id", "recipient_name", "threshold_message_id",
+            "threshold_message_text", "threshold_timestamp", "simulated_locality",
+        )
+        context = {key: session.get(key) for key in keys if session.get(key) is not None}
+    except Exception:
+        pass
+
+    conversation_id = context.get("conversation_id")
+    if conversation_id:
+        try:
+            from src.api.app import store
+            trigger_messages = []
+            with store._connect() as connection:
+                rows = connection.execute(
+                    "SELECT message_id, event_json, analysis_json FROM simulation_events "
+                    "WHERE conversation_id = ? ORDER BY received_at ASC",
+                    (conversation_id,),
+                ).fetchall()
+            for row in rows:
+                event = store._decode(row["event_json"], "event")
+                if str(event.get("sender_id", "")).lower().startswith("analyst:"):
+                    continue
+                evidence = event.get("threat_evidence") or {}
+                analysis = store._decode(row["analysis_json"], "analysis")
+                text_analysis = analysis.get("text_analysis") or {}
+                flagged = evidence.get("flagged_status")
+                if flagged is None:
+                    flagged = bool(
+                        float(text_analysis.get("risk_score") or 0) >= 0.4
+                        or text_analysis.get("detected_slangs")
+                    )
+                if flagged:
+                    trigger_messages.append({
+                        "message_id": row["message_id"],
+                        "sender_name": event.get("sender_display_name") or "Unknown sender",
+                        "sender_id": event.get("sender_id"),
+                        "timestamp": event.get("timestamp"),
+                        "text": event.get("text") or event.get("message_text") or "",
+                    })
+            context["trigger_messages"] = trigger_messages
+            context["conversation_participants"] = sorted({
+                name for row in rows
+                for name in (
+                    (store._decode(row["event_json"], "event").get("sender_display_name")),
+                    (store._decode(row["event_json"], "event").get("recipient_display_name")),
+                ) if name and name not in ("You", "Fictional participant")
+            })
+        except Exception as exc:
+            logger.debug("Could not resolve triggering messages for %s: %s", tracking_token, exc)
+    return context
 
 
 class DispatchConnectionManager:
@@ -377,11 +442,13 @@ async def track_honeypot_hit(
     lat: Optional[float] = Query(default=None),
     lon: Optional[float] = Query(default=None),
     target_node: Optional[str] = Query(default=None),
+    locality: Optional[str] = Query(default=None),
 ):
     format = format if isinstance(format, str) else None
     lat = float(lat) if isinstance(lat, (int, float)) else None
     lon = float(lon) if isinstance(lon, (int, float)) else None
     target_node = target_node if isinstance(target_node, str) else None
+    locality = locality if isinstance(locality, str) else None
     """
     Layer 1: Passive Baseline Logging & Geolocation Routing.
     Instantly captures visitor IP, User-Agent, ISP, timestamps, and pushes to Neo4j & SQLite.
@@ -390,12 +457,56 @@ async def track_honeypot_hit(
     client_host = request.client.host if request.client else "127.0.0.1"
     client_ip = extract_client_ip(headers, client_host)
 
-    # Passive network & geolocation resolution
+    # Resolve conversation context first so the simulation's selected locality
+    # is carried through to the payment-link dispatch.
+    case_context = _tracking_case_context(tracking_token)
+
+    # Passive network & geolocation resolution. An IP result is city-level;
+    # never turn a city centroid into a guessed neighborhood.
     ip_profile = resolve_ip_location(client_ip)
-    default_lat = float(ip_profile.get("latitude") or 28.6139)
-    default_lon = float(ip_profile.get("longitude") or 77.2090)
-    city = ip_profile.get("city") or "Delhi NCR"
+    default_lat = float(ip_profile.get("latitude") or 12.9716)
+    default_lon = float(ip_profile.get("longitude") or 77.5946)
+    ip_coordinates = {
+        "latitude": None if ip_profile.get("is_simulated") else default_lat,
+        "longitude": None if ip_profile.get("is_simulated") else default_lon,
+        "source": "fallback city estimate" if ip_profile.get("is_simulated") else "approximate IP geolocation",
+        "accuracy_meters": 1500.0,
+    }
+    city = ip_profile.get("city") or "Bengaluru"
     isp = ip_profile.get("isp") or "Broadband Provider"
+
+    # The simulator reuses chat profiles, but each fresh payment-link click
+    # should demonstrate a different Bengaluru locality and matching station.
+    # Explicit query coordinates/locality remain available for manual scenarios.
+    auto_rotate_locality = not locality and lat is None and lon is None and not target_node
+    if auto_rotate_locality:
+        selected_locality = next_bengaluru_scenario_locality()
+        case_context["simulated_locality"] = selected_locality["name"]
+        requested_locality = selected_locality["name"]
+    else:
+        requested_locality = locality or case_context.get("simulated_locality")
+    locality_profile = get_bengaluru_locality(requested_locality)
+    city_is_bengaluru = any(name in city.casefold() for name in ("bengaluru", "bangalore"))
+    use_bengaluru_scenario = bool(locality_profile) or city_is_bengaluru
+    locality_source = "approximate IP geolocation"
+    if requested_locality and not locality_profile:
+        raise HTTPException(status_code=422, detail="Unknown locality. Choose a listed Bengaluru locality.")
+    if locality_profile:
+        locality_source = "rotating simulation locality" if auto_rotate_locality else ("selected chat locality" if case_context.get("simulated_locality") and not locality else "selected locality override")
+        default_lat = float(locality_profile["latitude"])
+        default_lon = float(locality_profile["longitude"])
+        city = f"{locality_profile['name']}, Bengaluru"
+    elif city_is_bengaluru:
+        if ip_profile.get("is_simulated"):
+            city = "Bengaluru (fallback IP estimate)"
+            locality_source = "fallback city estimate"
+        else:
+            city = "Bengaluru (approximate IP location)"
+            locality_source = "approximate IP geolocation"
+    elif ip_profile.get("is_simulated"):
+        city = "Bengaluru (fallback IP estimate)"
+        use_bengaluru_scenario = True
+        locality_source = "fallback city estimate"
 
     # Allow simulation scenario node overrides if specified in query
     if target_node:
@@ -403,9 +514,21 @@ async def track_honeypot_hit(
         if sim_precinct:
             default_lat, default_lon = sim_precinct["latitude"] + 0.0002, sim_precinct["longitude"] + 0.0002
             city = f"Scenario Node: {sim_precinct.get('short_name')}"
+            locality_profile = None
+            use_bengaluru_scenario = sim_precinct in BENGALURU_PRECINCTS
+            locality_source = "selected dispatch node"
     elif lat is not None and lon is not None and -90 <= lat <= 90 and -180 <= lon <= 180:
         default_lat, default_lon = lat, lon
-        city = "Simulated Coordinate Pin"
+        if 12.65 <= lat <= 13.25 and 77.30 <= lon <= 77.85:
+            use_bengaluru_scenario = True
+            locality_profile = dict(nearest_bengaluru_locality(lat, lon))
+            city = f"{locality_profile['name']}, Bengaluru"
+            locality_source = "provided coordinates"
+        else:
+            city = "Coordinate Pin"
+            locality_profile = None
+            use_bengaluru_scenario = False
+            locality_source = "provided coordinates"
 
     # Passive device fingerprinting
     fp_hash, fp_meta = generate_device_fingerprint(client_ip, headers)
@@ -421,6 +544,23 @@ async def track_honeypot_hit(
     except Exception:
         pass
 
+    # A fixed buyer persona pin keeps the demonstration repeatable. The
+    # suspect/seller pin uses the selected locality or captured GPS.
+    buyer_locality = {"name": "MG Road", "latitude": 12.9756, "longitude": 77.6050}
+    buyer_coordinates = {
+        "latitude": buyer_locality["latitude"],
+        "longitude": buyer_locality["longitude"],
+        "locality": buyer_locality["name"],
+        "source": "scenario persona location",
+    } if use_bengaluru_scenario else None
+    has_location_coordinates = bool(locality_profile) or not ip_profile.get("is_simulated") or bool(target_node) or (lat is not None and lon is not None)
+    seller_coordinates = {
+        "latitude": default_lat if has_location_coordinates else None,
+        "longitude": default_lon if has_location_coordinates else None,
+        "locality": locality_profile["name"] if locality_profile else city,
+        "source": locality_source,
+    }
+
     hit_record = {
         "id": f"hit_{tracking_token}_{int(time.time()*1000)}",
         "tracking_token": tracking_token,
@@ -428,35 +568,63 @@ async def track_honeypot_hit(
         "ip": client_ip,
         "is_simulated": bool(ip_profile.get("is_simulated", False)),
         "country": ip_profile.get("country", "India"),
-        "region": ip_profile.get("region", "Delhi"),
+        "region": ip_profile.get("region", "Karnataka"),
         "city": city,
-        "latitude": default_lat,
-        "longitude": default_lon,
+        "latitude": default_lat if has_location_coordinates else None,
+        "longitude": default_lon if has_location_coordinates else None,
+        "locality": locality_profile["name"] if locality_profile else None,
         "isp": isp,
         "fingerprint_hash": fp_hash,
         "user_agent": fp_meta.get("user_agent", ""),
         "accept_language": fp_meta.get("accept_language", ""),
         "heuristics": fp_meta.get("heuristics", {}),
         "triangulation_layer": "LAYER_1_PASSIVE_IP",
-        "accuracy_meters": 1500.0,
+        "accuracy_meters": 1500.0 if has_location_coordinates else None,
     }
 
     # 1. Commit Layer 1 event to SQLite / PostgreSQL
     hit_id = postgres_client.record_honeypot_hit(hit_record)
 
     # 2. Haversine Police Routing - Calculate nearest among all registered precincts
-    dispatch_info = route_to_nearest_precinct(
-        target_lat=hit_record["latitude"],
-        target_lon=hit_record["longitude"],
-    )
+    assigned_station = bengaluru_precinct_for_locality(locality_profile) if locality_profile else None
+    if has_location_coordinates:
+        dispatch_info = route_to_nearest_precinct(
+            target_lat=hit_record["latitude"],
+            target_lon=hit_record["longitude"],
+            precincts=[assigned_station] if assigned_station else (BENGALURU_PRECINCTS if use_bengaluru_scenario else None),
+        )
+    else:
+        # Do not assign a precinct or display a point from a hard-coded fallback.
+        dispatch_info = {
+            "target_coordinates": {"latitude": None, "longitude": None},
+            "assigned_precinct": None,
+            "nearest_node_id": None,
+            "nearest_node_index": None,
+            "minimum_distance_km": None,
+            "all_precinct_evaluations": [],
+            "dispatch_status": "LOCATION_UNAVAILABLE",
+            "generated_at": datetime.now(timezone.utc).isoformat(),
+        }
     dispatch_info["tracking_token"] = tracking_token
     dispatch_info["hit_id"] = hit_id
     dispatch_info["city"] = hit_record["city"]
     dispatch_info["visitor_ip"] = client_ip
     dispatch_info["isp"] = isp
     dispatch_info["triangulation_layer"] = "LAYER_1_PASSIVE_IP"
-    dispatch_info["accuracy_meters"] = 1500.0
+    dispatch_info["accuracy_meters"] = 1500.0 if has_location_coordinates else None
     dispatch_info["timestamp"] = datetime.now(timezone.utc).isoformat()
+    dispatch_info["case_context"] = case_context
+    dispatch_info["locality"] = locality_profile["name"] if locality_profile else None
+    dispatch_info["location_source"] = locality_source
+    dispatch_info["bengaluru_zones"] = [
+        {"name": item["name"], "coordinates": {"latitude": item["latitude"], "longitude": item["longitude"]}}
+        for item in BENGALURU_PRECINCTS
+    ] if use_bengaluru_scenario else []
+    dispatch_info["seller_coordinates"] = seller_coordinates
+    dispatch_info["ip_coordinates"] = ip_coordinates
+    dispatch_info["seller_name"] = case_context.get("target_sender_name") or "Seller / suspect"
+    dispatch_info["buyer_coordinates"] = buyer_coordinates
+    dispatch_info["buyer_name"] = case_context.get("recipient_name") or "Buyer persona"
 
     # 3. Commit routing dispatch alert
     dispatch_id = postgres_client.record_dispatch_alert(dispatch_info)
@@ -473,8 +641,8 @@ async def track_honeypot_hit(
             "city": city,
             "region": ip_profile.get("region", ""),
             "country": ip_profile.get("country", "India"),
-            "latitude": default_lat,
-            "longitude": default_lon,
+            "latitude": ip_coordinates["latitude"],
+            "longitude": ip_coordinates["longitude"],
             "accuracy_meters": 1500.0,
             "triangulation_layer": "LAYER_1_PASSIVE_IP",
             "fingerprint_hash": fp_hash,
@@ -485,6 +653,8 @@ async def track_honeypot_hit(
         logger.debug(f"Neo4j triangulation notice: {e}")
 
     # 5. Advance State Machine
+    assigned = dispatch_info.get("assigned_precinct") or {}
+    assigned_name = assigned.get("name") or "precinct unavailable: IP location could not be resolved"
     state_machine.transition_state(
         entity_id=tracking_token,
         new_state=STATE_TARGET_GEO_LOCATED,
@@ -494,7 +664,7 @@ async def track_honeypot_hit(
     state_machine.transition_state(
         entity_id=tracking_token,
         new_state=STATE_DISPATCH_INITIATED,
-        reason=f"Assigned to {dispatch_info['assigned_precinct']['name']} ({dispatch_info['assigned_precinct']['distance_km']} km)",
+        reason=(f"Assigned to {assigned_name} ({assigned['distance_km']} km)" if assigned else assigned_name),
         details=dispatch_info,
     )
 
@@ -503,7 +673,7 @@ async def track_honeypot_hit(
 
     logger.info(
         f"[Layer 1 Passive Triangulation] Token: {tracking_token} | IP: {client_ip} | "
-        f"ISP: {isp} | Sector: {city} | Nearest: {dispatch_info['assigned_precinct']['name']}"
+        f"ISP: {isp} | Sector: {city} | Nearest: {assigned_name}"
     )
 
     if format == "json" or "application/json" in headers.get("accept", ""):
@@ -554,6 +724,7 @@ async def receive_high_precision_location(
     headers = dict(request.headers)
     client_host = request.client.host if request.client else "127.0.0.1"
     client_ip = extract_client_ip(headers, client_host)
+    ip_profile = resolve_ip_location(client_ip)
 
     # 1. Upgrade tracking record in SQLite / PostgreSQL with high precision GPS
     postgres_client.update_honeypot_gps(
@@ -572,20 +743,24 @@ async def receive_high_precision_location(
     )
 
     # 2. Recalculate Haversine routing using high-accuracy GPS coordinates!
-    dispatch_info = route_to_nearest_precinct(target_lat=lat, target_lon=lon)
+    in_bengaluru = 12.65 <= lat <= 13.25 and 77.30 <= lon <= 77.85
+    gps_locality = dict(nearest_bengaluru_locality(lat, lon)) if in_bengaluru else None
+    assigned_station = bengaluru_precinct_for_locality(gps_locality)
+    dispatch_info = route_to_nearest_precinct(
+        target_lat=lat,
+        target_lon=lon,
+        precincts=[assigned_station] if assigned_station else None,
+    )
     dispatch_info["tracking_token"] = tracking_token
-    dispatch_info["city"] = f"GPS Pin Drop (±{int(accuracy)}m)"
+    dispatch_info["city"] = f"{gps_locality['name']}, Bengaluru (browser GPS)" if gps_locality else f"GPS Pin Drop (±{int(accuracy)}m)"
     dispatch_info["visitor_ip"] = client_ip
     dispatch_info["triangulation_layer"] = "LAYER_2_ACTIVE_GPS"
     dispatch_info["accuracy_meters"] = accuracy
     dispatch_info["timestamp"] = datetime.now(timezone.utc).isoformat()
 
-    # Commit updated dispatch alert
-    dispatch_id = postgres_client.record_dispatch_alert(dispatch_info)
-    dispatch_info["dispatch_id"] = dispatch_id
-
     # 3. Resolve suspect_id
     suspect_id = "target_suspect"
+    case_context = _tracking_case_context(tracking_token)
     try:
         from src.ingestion.smart_honeypot_bot import buyer_bot
         for ent_id, sess in buyer_bot.sessions.items():
@@ -594,6 +769,28 @@ async def receive_high_precision_location(
                 break
     except Exception:
         pass
+    dispatch_info["case_context"] = case_context
+    buyer_locality = {"name": "MG Road", "latitude": 12.9756, "longitude": 77.6050} if in_bengaluru else None
+    dispatch_info["locality"] = gps_locality["name"] if gps_locality else None
+    dispatch_info["location_source"] = "GPS coordinates" if gps_locality else "GPS coordinates; outside Bengaluru station map"
+    dispatch_info["bengaluru_zones"] = [
+        {"name": item["name"], "coordinates": {"latitude": item["latitude"], "longitude": item["longitude"]}}
+        for item in BENGALURU_PRECINCTS
+    ] if in_bengaluru else []
+    dispatch_info["seller_name"] = case_context.get("target_sender_name") or "Seller / suspect"
+    dispatch_info["seller_coordinates"] = {"latitude": lat, "longitude": lon, "locality": gps_locality["name"] if gps_locality else None, "source": "browser GPS"}
+    dispatch_info["ip_coordinates"] = {
+        "latitude": float(ip_profile.get("latitude") or 12.9716),
+        "longitude": float(ip_profile.get("longitude") or 77.5946),
+        "source": "fallback city estimate" if ip_profile.get("is_simulated") else "approximate IP geolocation",
+        "accuracy_meters": 1500.0,
+    }
+    dispatch_info["buyer_name"] = case_context.get("recipient_name") or "Buyer persona"
+    dispatch_info["buyer_coordinates"] = ({"latitude": buyer_locality["latitude"], "longitude": buyer_locality["longitude"], "locality": buyer_locality["name"], "source": "scenario persona location"} if buyer_locality else None)
+
+    # Commit updated dispatch alert with its report correlation data.
+    dispatch_id = postgres_client.record_dispatch_alert(dispatch_info)
+    dispatch_info["dispatch_id"] = dispatch_id
 
     # 4. Push High-Precision GPS node to Neo4j graph
     try:
@@ -753,10 +950,10 @@ def list_registered_precincts(_: Principal = Depends(require_roles("reviewer", "
     """Return registered precinct nodes for multi-computer demo routing."""
     return {
         "status": "success",
-        "count": len(POLICE_PRECINCTS),
+        "count": len(POLICE_PRECINCTS) + len(BENGALURU_PRECINCTS),
         "precincts": [{"id": item["id"], "node_id": item["node_id"], "name": item["name"],
                         "latitude": item["latitude"], "longitude": item["longitude"]}
-                       for item in POLICE_PRECINCTS],
+                       for item in [*POLICE_PRECINCTS, *BENGALURU_PRECINCTS]],
     }
 
 
@@ -785,7 +982,7 @@ async def websocket_dispatch_stream(
             "event": "CONNECTED",
             "message": "Connected to DrugShield-AI tactical dispatch stream",
             "assigned_client_node": norm_id,
-            "registered_precincts": [p["id"] for p in POLICE_PRECINCTS],
+            "registered_precincts": [p["id"] for p in [*POLICE_PRECINCTS, *BENGALURU_PRECINCTS]],
         })
         while True:
             text_data = await websocket.receive_text()

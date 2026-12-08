@@ -52,6 +52,12 @@ document.addEventListener("DOMContentLoaded", async () => {
   });
   currentContact = ContactsData.CONTACTS.find(contact => contact.id === savedState?.activeContactId) || ContactsData.CONTACTS[0];
 
+  try {
+    await window.SimulatorAPI.resetThreshold("whatsapp", currentContact.chat_id || currentContact.id);
+  } catch (error) {
+    console.warn("[WhatsApp] Could not reset this chat's threshold on reload:", error);
+  }
+
   function persistLocalState() {
     window.WhatsAppLocalStore.save({ contacts: ContactsData.CONTACTS, chatHistories, activeContactId: currentContact?.id });
   }

@@ -2,9 +2,11 @@
 window.SimulatorAPI = (function () {
   const API_BASE = window.DRUGSHIELD_API_URL || "http://127.0.0.1:8000";
   const LOCAL_BASE = "";
+  const resetConversations = new Set();
 
   async function ingestMessage(data) {
     const conversationId = String(data.chat_id || "telegram-conversation");
+    await ensureThresholdReset("telegram", conversationId);
     const isAnalyst = Boolean(data.is_analyst);
     const participantId = String(data.participant_id || data.sender_id || data.sender_phone || data.sender_username || `participant:${conversationId}`);
     const senderId = isAnalyst ? `analyst:${conversationId}` : participantId;
@@ -62,6 +64,26 @@ window.SimulatorAPI = (function () {
     return response.ok ? response.json() : { ok: false };
   }
 
+  async function resetThreshold(channel, conversationId) {
+    const key = `${channel}:${conversationId}`;
+    if (resetConversations.has(key)) return { status: "already_reset" };
+    const response = await fetch(`${API_BASE}/api/v1/simulation-state/reset`, {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ channel, conversation_id: String(conversationId) })
+    });
+    if (!response.ok) {
+      throw new Error(`Could not reset this chat's threshold (HTTP ${response.status}). Restart the API server, reload the simulation, then try again.`);
+    }
+    const result = await response.json();
+    resetConversations.add(key);
+    return result;
+  }
+
+  async function ensureThresholdReset(channel, conversationId) {
+    const key = `${channel}:${conversationId}`;
+    if (!resetConversations.has(key)) await resetThreshold(channel, conversationId);
+  }
+
   function showAnalysisResult(result) {
     // Secret backend monitoring: log to debug console only, never display to the suspect
     console.debug("[DrugShield Secret Backend Analysis]", result);
@@ -71,5 +93,5 @@ window.SimulatorAPI = (function () {
     }
   }
 
-  return { ingestMessage, getBootstrapData, createChat, getEngineStatus, showAnalysisResult };
+  return { ingestMessage, getBootstrapData, createChat, getEngineStatus, resetThreshold, showAnalysisResult };
 })();

@@ -148,6 +148,12 @@ document.addEventListener("DOMContentLoaded", async () => {
     currentChat = channels.find(chat => chat.id === savedState.activeChatId) || channels[0];
   }
 
+  try {
+    await window.SimulatorAPI.resetThreshold("telegram", currentChat.id);
+  } catch (error) {
+    console.warn("[Telegram] Could not reset this chat's threshold on reload:", error);
+  }
+
   function persistLocalState() {
     window.TelegramLocalStore.save({ channels, activeChatId: currentChat && currentChat.id });
   }

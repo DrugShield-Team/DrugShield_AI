@@ -1,7 +1,9 @@
 (() => {
   'use strict';
   const $ = (s) => document.querySelector(s);
-  const state = { user:null, cases:[], selected:null, dispatches:[], hits:[], caseSeen:new Set(), hasLoadedCases:false, timer:null, prefs:loadPreferences(), setGraphMotion:null, view:'overview' };
+  const state = { user:null, cases:[], selected:null, dispatches:[], hits:[], caseSeen:new Set(), hasLoadedCases:false, timer:null, dispatchSocket:null, dispatchReconnectTimer:null, dispatchMap:null, dispatchMapTiles:null, dispatchMapLayers:null, prefs:loadPreferences(), setGraphMotion:null, view:'overview' };
+  let dispatchAudioContext=null;
+  const dispatchesWithBeep=new Set();
   const esc = v => String(v ?? '').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
   const when = v => { const d=new Date(v); return v && !Number.isNaN(d.valueOf()) ? d.toLocaleString() : '—'; };
   const channel = v => ({instagram:'Instagram',telegram:'Telegram',whatsapp:'WhatsApp'}[v] || v || 'Unknown');
@@ -41,6 +43,139 @@
   }
   function updatePreference(key,value){state.prefs[key]=value;savePreferences();applyPreferences();if(key==='refreshSeconds')scheduleRefresh();}
   function signOut(){fetch('/api/v1/auth/logout',{method:'POST',credentials:'include'}).catch(()=>{});$('#password').value='';$('#settings-dialog').close();lock();}
+  function renderDispatchMap(data, latitude, longitude, hasCoordinates){
+    const element=$('#em-leaflet-map');
+    if(!element)return;
+    if(!window.L){element.innerHTML='<p class="dispatch-map-status">Map library unavailable. Check your network and refresh.</p>';return;}
+    if(!state.dispatchMap){
+      const map=L.map(element,{zoomControl:true,scrollWheelZoom:true});
+      const tiles=L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png',{
+        maxZoom:19,
+        attribution:'&copy; <a href="https://www.openstreetmap.org/copyright" target="_blank" rel="noopener">OpenStreetMap contributors</a>'
+      });
+      tiles.on('tileerror',()=>{const note=element.querySelector('.dispatch-map-status');if(note)note.textContent='Map tiles unavailable. Check your internet connection.';});
+      tiles.addTo(map);
+      state.dispatchMap=map;
+      state.dispatchMapTiles=tiles;
+      state.dispatchMapLayers=L.layerGroup().addTo(map);
+      const note=document.createElement('div');note.className='dispatch-map-status';element.appendChild(note);
+      const legend=document.createElement('div');legend.className='dispatch-map-legend';legend.innerHTML='<span><i class="seller-dot"></i>Seller</span><span><i class="buyer-dot"></i>Buyer</span>';element.appendChild(legend);
+    }
+    const map=state.dispatchMap,layers=state.dispatchMapLayers;
+    layers.clearLayers();
+    const points=[];
+    const addPoint=(name,point,color,detail)=>{
+      if(!point||point.latitude==null||point.longitude==null||!Number.isFinite(Number(point.latitude))||!Number.isFinite(Number(point.longitude)))return;
+      const ll=[Number(point.latitude),Number(point.longitude)];
+      const icon=L.divIcon({
+        className:'dispatch-pin-icon',
+        html:`<svg viewBox="0 0 24 30" aria-hidden="true"><path d="M12 1C5.93 1 1 5.93 1 12c0 8.1 11 17 11 17s11-8.9 11-17C23 5.93 18.07 1 12 1Z" fill="${color}" stroke="#fff" stroke-width="1.5"/><circle cx="12" cy="11.5" r="3.5" fill="#fff"/></svg>`,
+        iconSize:[26,32],iconAnchor:[13,31],popupAnchor:[0,-30],tooltipAnchor:[10,-24]
+      });
+      const marker=L.marker(ll,{icon}).addTo(layers);
+      marker.bindPopup(`<strong>${esc(name)}</strong><br>${esc(point.locality||'')}<br>${ll[0].toFixed(5)}, ${ll[1].toFixed(5)}<br>${esc(detail||point.source||'')}`);
+      marker.bindTooltip(`${name} · ${ll[0].toFixed(5)}, ${ll[1].toFixed(5)}`);
+      points.push(ll);
+    };
+    const seller=data.seller_coordinates||data.target_coordinates||{};
+    const buyer=data.buyer_coordinates||{};
+    addPoint('Seller / suspect',seller,'#d83442',data.location_source||seller.source);
+    addPoint('Buyer persona pin',buyer,'#239b70',buyer.source||'Scenario buyer location');
+    const note=element.querySelector('.dispatch-map-status');
+    if(note)note.textContent=`Seller pin: ${data.location_source||'location source unavailable'}.`;
+    if(points.length>1)map.fitBounds(points,{padding:[32,32],maxZoom:14});
+    else if(points.length)map.setView(points[0],12);
+    else map.setView([12.9716,77.5946],11);
+    window.setTimeout(()=>map.invalidateSize(),120);
+  }
+  function primeDispatchAudio(){
+    try{
+      const AudioContext=window.AudioContext||window.webkitAudioContext;
+      if(!AudioContext)return;
+      dispatchAudioContext=dispatchAudioContext||new AudioContext();
+      if(dispatchAudioContext.state==='suspended')dispatchAudioContext.resume().catch(()=>{});
+    }catch{}
+  }
+  document.addEventListener('pointerdown',primeDispatchAudio,{once:true});
+  document.addEventListener('keydown',primeDispatchAudio,{once:true});
+  function playDispatchAlertSound(){
+    try{
+      const AudioContext=window.AudioContext||window.webkitAudioContext;
+      if(!AudioContext)return;
+      const context=dispatchAudioContext||new AudioContext();
+      dispatchAudioContext=context;
+      const start=context.currentTime+.02,oscillator=context.createOscillator(),gain=context.createGain();
+      oscillator.type='sine';oscillator.frequency.setValueAtTime(880,start);
+      gain.gain.setValueAtTime(.0001,start);
+      gain.gain.linearRampToValueAtTime(.18,start+.015);
+      gain.gain.setValueAtTime(.18,start+.12);
+      gain.gain.linearRampToValueAtTime(.0001,start+.2);
+      oscillator.connect(gain);gain.connect(context.destination);oscillator.start(start);oscillator.stop(start+.21);
+      if(context.state==='suspended')context.resume().catch(()=>{});
+    }catch{}
+  }
+  function showDispatchAlert(data,shouldBeep=false){
+    const backdrop=$('#emergency-modal-backdrop');
+    if(!backdrop)return;
+    const assigned=data.assigned_precinct||{};
+    const coordinates=data.target_coordinates||{};
+    const latitude=Number(coordinates.latitude),longitude=Number(coordinates.longitude);
+    const hasCoordinates=coordinates.latitude!==null&&coordinates.latitude!==undefined&&coordinates.longitude!==null&&coordinates.longitude!==undefined&&Number.isFinite(latitude)&&Number.isFinite(longitude);
+    const token=data.tracking_token||'—';
+    $('#em-modal-token').textContent=token;
+    $('#em-modal-ip').textContent=data.visitor_ip||'—';
+    $('#em-modal-city').textContent=data.city||'—';
+    const fmt=p=>p&&p.latitude!=null&&p.longitude!=null&&Number.isFinite(Number(p.latitude))&&Number.isFinite(Number(p.longitude))?`${Number(p.latitude).toFixed(5)}, ${Number(p.longitude).toFixed(5)}`:'Coordinates unavailable';
+    const seller=data.seller_coordinates||coordinates,buyer=data.buyer_coordinates||{};
+    $('#em-modal-coords').textContent=fmt(data.ip_coordinates||coordinates);
+    $('#em-modal-seller').textContent=data.seller_name||data.case_context?.target_sender_name||'Seller / suspect';
+    $('#em-modal-seller-coords').textContent=fmt(seller);
+    $('#em-modal-buyer').textContent=data.buyer_name||data.case_context?.recipient_name||'Buyer persona';
+    $('#em-modal-buyer-coords').textContent=fmt(buyer);
+    $('#em-modal-precinct').textContent=assigned.name||'—';
+    const distance=data.display_distance_km??assigned.distance_km;
+    const eta=data.display_eta_minutes??assigned.estimated_eta_minutes;
+    $('#em-modal-dist').textContent=distance==null?'—':`${distance} km`;
+    $('#em-modal-eta').textContent=eta==null?'—':`~${eta} min`;
+    $('#em-modal-role').textContent=data.assigned_role||'PRIMARY DISPATCH RECOMMENDED';
+    const reportToken=encodeURIComponent(token);
+    $('#em-modal-docket').href=`/api/v1/cases/${reportToken}/report`;
+    backdrop.classList.remove('hidden');
+    renderDispatchMap(data,latitude,longitude,hasCoordinates);
+    if(shouldBeep&&token!=='—'&&!dispatchesWithBeep.has(token)){
+      dispatchesWithBeep.add(token);
+      playDispatchAlertSound();
+    }
+    $('#em-modal-close').focus();
+  }
+  function closeDispatchAlert(){
+    $('#emergency-modal-backdrop')?.classList.add('hidden');
+  }
+  function connectDispatchStream(){
+    if(!state.user||!window.WebSocket)return;
+    if(state.dispatchSocket&&[WebSocket.CONNECTING,WebSocket.OPEN].includes(state.dispatchSocket.readyState))return;
+    const protocol=location.protocol==='https:'?'wss:':'ws:';
+    const socket=new WebSocket(`${protocol}//${location.host}/api/v1/ws/dispatch?node=ALL`);
+    state.dispatchSocket=socket;
+    socket.onmessage=event=>{
+      try{
+        const payload=JSON.parse(event.data);
+        if(payload.event==='POLICE_DISPATCH_ALERT'&&payload.is_primary&&payload.data){
+          const phishingLinkClick=payload.data.triangulation_layer==='LAYER_1_PASSIVE_IP';
+          showDispatchAlert(payload.data,phishingLinkClick);
+        }
+      }catch{}
+    };
+    socket.onclose=()=>{
+      if(state.dispatchSocket===socket)state.dispatchSocket=null;
+      if(state.user)state.dispatchReconnectTimer=setTimeout(connectDispatchStream,3000);
+    };
+  }
+  function stopDispatchStream(){
+    clearTimeout(state.dispatchReconnectTimer);state.dispatchReconnectTimer=null;
+    const socket=state.dispatchSocket;state.dispatchSocket=null;
+    if(socket&&socket.readyState<WebSocket.CLOSING)socket.close();
+  }
   async function api(path,options={}) {
     const r=await fetch(path,{credentials:'include',...options,headers:{'Content-Type':'application/json',...(options.headers||{})}});
     if(r.status===401){lock();throw Error('Your session expired. Sign in again.');}
@@ -59,7 +194,7 @@
     }
     return data;
   }
-  function lock(){clearInterval(state.timer);state.timer=null;state.user=null;if($('#settings-dialog').open)$('#settings-dialog').close();$('#app-view').classList.add('hidden');$('#login-view').classList.remove('hidden');}
+  function lock(){clearInterval(state.timer);state.timer=null;state.user=null;stopDispatchStream();closeDispatchAlert();if($('#settings-dialog').open)$('#settings-dialog').close();$('#app-view').classList.add('hidden');$('#login-view').classList.remove('hidden');}
   async function enter(user){
     if(!user.roles?.some(x=>['reviewer','admin'].includes(x))){$('#login-error').textContent='This account does not have reviewer access.';await fetch('/api/v1/auth/logout',{method:'POST',credentials:'include'});return;}
     state.user=user;state.caseSeen=new Set();state.hasLoadedCases=false;$('#user-name').textContent=user.username;$('#user-initials').textContent=(user.username[0]||'R').toUpperCase();
@@ -69,7 +204,7 @@
     stationLabel.hidden=!user.station;
     stationLabel.textContent=user.station?'Station: '+user.station:'';
     $('#admin-users-link').classList.toggle('hidden',!user.roles.includes('admin'));
-    $('#login-view').classList.add('hidden');$('#app-view').classList.remove('hidden');applyPreferences();await refresh();scheduleRefresh();
+    $('#login-view').classList.add('hidden');$('#app-view').classList.remove('hidden');applyPreferences();connectDispatchStream();await refresh();scheduleRefresh();
     if(user.roles.includes('admin'))loadAdminUsers();
   }
   $('#login-form').addEventListener('submit',async e=>{
@@ -78,6 +213,22 @@
     catch(err){$('#login-error').textContent=err.message;}finally{button.disabled=false;}
   });
   $('#settings-signout').addEventListener('click',signOut);
+  $('#em-modal-close').addEventListener('click',closeDispatchAlert);
+  $('#em-modal-ack').addEventListener('click',async()=>{
+    const token=$('#em-modal-token').textContent.trim();
+    if(!token||token==='—'){toast('This alert has no tracking token.');return;}
+    const button=$('#em-modal-ack');button.disabled=true;
+    try{
+      const result=await api('/api/v1/dispatch/alerts/'+encodeURIComponent(token)+'/acknowledge',{method:'POST',body:'{}'});
+      closeDispatchAlert();
+      await refresh();
+      setDashboardView('overview',{push:true,scroll:true});
+      toast(result.created?'Case added to the case queue.':'Case is already in the case queue.');
+    }catch(e){toast(e.message);}
+    finally{button.disabled=false;}
+  });
+  $('#emergency-modal-backdrop').addEventListener('click',event=>{if(event.target===$('#emergency-modal-backdrop'))closeDispatchAlert();});
+  document.addEventListener('keydown',event=>{if(event.key==='Escape'&&!$('#emergency-modal-backdrop').classList.contains('hidden'))closeDispatchAlert();});
   document.querySelectorAll('[data-open-settings]').forEach(button=>button.addEventListener('click',()=>$('#settings-dialog').showModal()));
   $('#settings-dialog').addEventListener('click',event=>{if(event.target===$('#settings-dialog'))$('#settings-dialog').close();});
   $('#settings-theme').addEventListener('change',event=>updatePreference('theme',event.target.value));
@@ -126,7 +277,7 @@
   });
   $('#refresh-reviewers').addEventListener('click',loadAdminUsers);
   applyPreferences();
-  $('.sidebar nav').addEventListener('click',event=>{
+  document.addEventListener('click',event=>{
     const link=event.target.closest('[data-view]');if(!link)return;
     event.preventDefault();setDashboardView(link.dataset.view,{push:true,scroll:true});
   });

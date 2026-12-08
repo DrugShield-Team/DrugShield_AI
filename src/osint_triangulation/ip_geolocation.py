@@ -18,13 +18,15 @@ from urllib.request import Request, urlopen
 
 logger = logging.getLogger("DrugShield.IPGeolocation")
 
-# Simulated Default Coordinates (Delhi NCR center) fallback if network is completely offline
+# Synthetic Bengaluru center fallback when IP geolocation cannot be resolved.
+# The API layer selects a fictional neighborhood for the simulation; it does
+# not represent a neighborhood derived from the visitor's IP address.
 DEFAULT_SIMULATED_LOCATION = {
     "country": "India",
-    "region": "Delhi",
-    "city": "New Delhi",
-    "latitude": 28.6139,
-    "longitude": 77.2090,
+    "region": "Karnataka",
+    "city": "Bengaluru",
+    "latitude": 12.9716,
+    "longitude": 77.5946,
     "isp": "Broadband Fiber Gateway",
 }
 

@@ -100,6 +100,11 @@ class SimulationEvent(BaseModel):
     simulated_locality: Optional[str] = Field(default=None, max_length=100)
 
 
+class SimulationStateResetRequest(BaseModel):
+    channel: Literal["telegram", "whatsapp"]
+    conversation_id: str = Field(min_length=1, max_length=160)
+
+
 class ReviewRequest(BaseModel):
     action: Literal["accept", "further_review", "dismiss"]
     note: str = Field(default="", max_length=4000)
@@ -114,13 +119,16 @@ STATIONS = ("Bangalore North", "Bangalore East", "Bangalore South", "Bangalore W
 SIMULATED_LOCALITY_STATIONS = {
     "bangalore north": "Bangalore North", "yelahanka": "Bangalore North", "hebbal": "Bangalore North",
     "malleshwaram": "Bangalore North", "peenya": "Bangalore North", "jakkur": "Bangalore North",
+    "thanisandra": "Bangalore North", "sahakar nagar": "Bangalore North", "vidyaranyapura": "Bangalore North",
     "bangalore east": "Bangalore East", "whitefield": "Bangalore East", "indiranagar": "Bangalore East",
     "marathahalli": "Bangalore East", "kr puram": "Bangalore East", "brookefield": "Bangalore East",
+    "bellandur": "Bangalore East", "hoodi": "Bangalore East", "kadugodi": "Bangalore East", "domlur": "Bangalore East",
     "bangalore south": "Bangalore South", "jayanagar": "Bangalore South", "jp nagar": "Bangalore South",
-    "koramangala": "Bangalore South",
-    "banashankari": "Bangalore South", "basavanagudi": "Bangalore South", "electronic city": "Bangalore South",
+    "koramangala": "Bangalore South", "hsr layout": "Bangalore South", "btm layout": "Bangalore South",
+    "banashankari": "Bangalore South", "basavanagudi": "Bangalore South", "electronic city": "Bangalore South", "arekere": "Bangalore South",
     "bangalore west": "Bangalore West", "vijayanagar": "Bangalore West", "rajajinagar": "Bangalore West",
     "kengeri": "Bangalore West", "nagarbhavi": "Bangalore West", "magadi road": "Bangalore West",
+    "basaveshwaranagar": "Bangalore West", "yeshwanthpur": "Bangalore West", "chandra layout": "Bangalore West",
 }
 
 
@@ -200,9 +208,10 @@ async def security_and_request_middleware(request: Request, call_next):
         METRICS["client_errors"] += 1
     response.headers["X-Content-Type-Options"] = "nosniff"
     response.headers["X-Frame-Options"] = "DENY"
-    response.headers["Referrer-Policy"] = "no-referrer"
+    # OSM's web tile service requires a valid Referer; send only our origin.
+    response.headers["Referrer-Policy"] = "strict-origin-when-cross-origin"
     response.headers["Cache-Control"] = "no-store"
-    response.headers["Content-Security-Policy"] = "default-src 'self' 'unsafe-inline' 'unsafe-eval' data: blob: ws: http:; frame-ancestors 'none'"
+    response.headers["Content-Security-Policy"] = "default-src 'self' 'unsafe-inline' 'unsafe-eval' data: blob: ws: wss: http: https:; frame-ancestors 'none'"
     if APP_ENV == "production":
         response.headers["Strict-Transport-Security"] = "max-age=31536000; includeSubDomains"
     request_id = str(uuid.uuid4())
@@ -512,6 +521,8 @@ async def receive_simulation_event(
     correlation_res = {"cross_platform_correlated": False, "match_count": 0, "matched_platforms": []}
     case_id: Optional[str] = None
     policy = dict(raw_policy)
+    threat_score = 0.0
+    is_threat_flag = False
 
     if not is_analyst_sender:
         # Cross-platform suspect intelligence correlation
@@ -611,6 +622,21 @@ async def receive_simulation_event(
                 simulation_post_url=sim_url,
                 message_text=event.text,
             )
+            # Retain the conversation identity with its token for later report lookup.
+            if smart_bot_data:
+                session = buyer_bot.sessions.get(target_entity_id, {})
+                session.update({
+                    "conversation_id": event.conversation_id,
+                    "channel": event.channel,
+                    "target_sender_id": event.sender_id,
+                    "target_sender_name": event.sender_display_name,
+                    "recipient_id": event.recipient_id,
+                    "recipient_name": event.recipient_display_name,
+                    "simulated_locality": event.simulated_locality,
+                    "threshold_message_id": event.message_id,
+                    "threshold_message_text": event.text,
+                    "threshold_timestamp": event.timestamp.isoformat(),
+                })
             case_id = str(uuid.uuid4())
             policy["review_required"] = True
             policy["triage_status"] = "pending_review"
@@ -658,6 +684,30 @@ async def receive_simulation_event(
     ]
     public_analysis = _hide_local_paths(analysis, attachment_records)
     public_policy = _hide_local_paths(policy, attachment_records)
+    event_dict["threat_evidence"] = {
+        "flagged_status": bool(is_threat_flag),
+        "threat_score": float(threat_score),
+        "detected_terms": list(analysis.get("text_analysis", {}).get("detected_slangs", [])),
+        "review_reasons": public_policy.get("reasons", []),
+    }
+    # Persist the token-to-conversation link with the threshold event. The bot
+    # session itself is in memory and may disappear before a reviewer opens the
+    # docket, which previously left the report without chat metadata/transcript.
+    bot_session = buyer_bot.sessions.get(target_entity_id, {})
+    if bot_session.get("token"):
+        event_dict["honeypot_context"] = {
+            "tracking_token": bot_session["token"],
+            "conversation_id": event.conversation_id,
+            "channel": event.channel,
+            "target_sender_id": event.sender_id,
+            "target_sender_name": event.sender_display_name,
+            "recipient_id": event.recipient_id,
+            "recipient_name": event.recipient_display_name,
+            "threshold_message_id": bot_session.get("threshold_message_id"),
+            "threshold_message_text": bot_session.get("threshold_message_text"),
+            "threshold_timestamp": bot_session.get("threshold_timestamp"),
+            "simulated_locality": bot_session.get("simulated_locality"),
+        }
     for item in attachment_records:
         item.pop("analysis_path", None)
 
@@ -736,6 +786,17 @@ async def receive_simulation_event(
     }
 
 
+@app.post("/api/v1/simulation-state/reset")
+def reset_simulation_threshold(
+    payload: SimulationStateResetRequest,
+    _: Principal = Depends(optional_simulation_user),
+) -> Dict[str, Any]:
+    """Start a fresh threshold count for one chat when its simulation page reloads."""
+    state = state_machine.reset_entity(payload.conversation_id)
+    buyer_bot.sessions.pop(payload.conversation_id, None)
+    return {"status": "reset", "channel": payload.channel, **state}
+
+
 @app.get("/api/v1/cases")
 def list_cases(status: Optional[str] = None, limit: int = 100,
                principal: Principal = Depends(require_roles("reviewer", "admin"))) -> Dict[str, Any]:
@@ -748,6 +809,128 @@ def list_cases(status: Optional[str] = None, limit: int = 100,
     cases = store.list_cases(status=status, limit=500)
     cases = [case for case in cases if _case_visible_to_user(case, principal)][:limit]
     return {"cases": cases, "count": len(cases)}
+
+
+@app.post("/api/v1/dispatch/alerts/{tracking_token}/acknowledge")
+def acknowledge_dispatch_alert(
+    tracking_token: str,
+    principal: Principal = Depends(require_roles("reviewer", "admin")),
+) -> Dict[str, Any]:
+    """Create or surface the review case associated with an acknowledged dispatch alert."""
+    token = tracking_token.strip()
+    if not token or len(token) > 128:
+        raise HTTPException(status_code=422, detail="Invalid tracking token")
+
+    dispatch = next((
+        item for item in postgres_client.get_recent_dispatch_alerts(limit=500)
+        if item.get("tracking_token") == token
+    ), None)
+    if not dispatch:
+        raise HTTPException(status_code=404, detail="Dispatch alert not found")
+    details = dispatch.get("details") if isinstance(dispatch.get("details"), dict) else {}
+    context = details.get("case_context") if isinstance(details.get("case_context"), dict) else {}
+    locality = details.get("locality") or context.get("simulated_locality")
+    jurisdiction = _resolve_simulated_station(locality)
+    now = datetime.now(timezone.utc).isoformat()
+
+    # Find the threshold event that produced this token and reuse its case when
+    # present, so repeated acknowledgements cannot create duplicate cases.
+    source_event = None
+    with store._connect() as connection:
+        rows = connection.execute(
+            "SELECT event_id, channel, conversation_id, message_id, event_json, analysis_json "
+            "FROM simulation_events ORDER BY received_at DESC LIMIT 5000"
+        ).fetchall()
+        for row in rows:
+            event = store._decode(row["event_json"], "event")
+            if (event.get("honeypot_context") or {}).get("tracking_token") == token:
+                source_event = (row, event, store._decode(row["analysis_json"], "analysis"))
+                break
+
+    if source_event:
+        row, event, analysis = source_event
+        with store._connect() as connection:
+            existing = connection.execute(
+                "SELECT case_id, report_json FROM evidence_cases WHERE event_id=?",
+                (row["event_id"],),
+            ).fetchone()
+        if existing:
+            report = store._decode(existing["report_json"], "report")
+            summary = report.setdefault("summary", {})
+            if jurisdiction:
+                summary["jurisdiction"] = jurisdiction
+            summary["tracking_token"] = token
+            report["dispatch"] = details
+            report["acknowledged_at"] = now
+            digest = sha256_json({key: value for key, value in report.items() if key != "integrity"})
+            report["integrity"] = {"algorithm": "sha256", "digest": digest}
+            with store._connect() as connection:
+                connection.execute(
+                    "UPDATE evidence_cases SET report_json=?, report_sha256=? WHERE case_id=?",
+                    (store._encode(report, "report"), digest, existing["case_id"]),
+                )
+            return {"case_id": existing["case_id"], "created": False}
+        event_id = row["event_id"]
+        channel = row["channel"]
+        conversation_id = row["conversation_id"]
+        message_id = row["message_id"]
+    else:
+        # Keep a reviewable event if chat evidence was removed before the alert
+        # was acknowledged.
+        event_id = str(uuid.uuid4())
+        channel = str(context.get("channel") or "simulation")
+        conversation_id = str(context.get("conversation_id") or token)
+        message_id = f"dispatch-ack-{token}"
+        event = {
+            "event_id": event_id, "channel": channel,
+            "conversation_id": conversation_id, "message_id": message_id,
+            "timestamp": now, "sender_id": context.get("target_sender_id") or "unknown",
+            "sender_display_name": context.get("target_sender_name") or "Simulation participant",
+            "recipient_id": context.get("recipient_id"),
+            "recipient_display_name": context.get("recipient_name"),
+            "text": context.get("threshold_message_text") or "Dispatch alert acknowledged for review.",
+            "honeypot_context": {"tracking_token": token, **context},
+        }
+        analysis = {}
+
+    case_id = str(uuid.uuid4())
+    report = {
+        "schema_version": 1,
+        "event_id": event_id,
+        "created_at": now,
+        "status": "pending_review",
+        "decision_scope": "evidence_for_human_review_only",
+        "summary": {
+            "channel": channel, "conversation_id": conversation_id,
+            "message_id": message_id, "timestamp": event.get("timestamp") or now,
+            "sender_id": event.get("sender_id"),
+            "sender_display_name": event.get("sender_display_name"),
+            "recipient_id": event.get("recipient_id"),
+            "recipient_display_name": event.get("recipient_display_name"),
+            "message_text": event.get("text") or event.get("message_text"),
+            "review_required": True, "reason_count": 0,
+            "tracking_token": token, "simulated_locality": locality,
+            "jurisdiction": jurisdiction,
+        },
+        "attachments": [], "analysis": analysis,
+        "review_policy": {
+            "review_required": True, "triage_status": "pending_review",
+            "reasons": ["Dispatch alert acknowledged for human review"],
+        },
+        "dispatch": details,
+        "source_event": event,
+    }
+    digest = sha256_json(report)
+    report["integrity"] = {"algorithm": "sha256", "digest": digest}
+    if source_event:
+        store.create_case(case_id, event_id, report, digest)
+    else:
+        store.save_event_and_case(
+            event_id=event_id, channel=channel, conversation_id=conversation_id,
+            message_id=message_id, event=event, analysis=analysis,
+            case_id=case_id, report=report, report_sha256=digest,
+        )
+    return {"case_id": case_id, "created": True}
 
 
 @app.get("/api/v1/cases/{case_id}")

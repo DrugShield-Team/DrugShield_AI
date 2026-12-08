@@ -283,6 +283,43 @@ class ThreatStateMachine:
         logger.info(f"[State Machine] Registered entity '{entity_id}' as {persona or initial_state}")
         return self.get_entity_state(entity_id)
 
+    def reset_entity(self, entity_id: str, reason: str = "Simulation page reloaded") -> Dict[str, Any]:
+        """Reset one simulation conversation to a fresh passive-monitor threshold."""
+        now = datetime.now(timezone.utc).isoformat()
+        with self._get_connection() as conn:
+            cur = conn.cursor()
+            cur.execute("SELECT current_state FROM entity_state_machine WHERE entity_id = ?", (entity_id,))
+            row = cur.fetchone()
+            previous_state = row["current_state"] if row else "UNINITIALIZED"
+            cur.execute(
+                """
+                INSERT INTO entity_state_machine
+                    (entity_id, current_state, flag_count, highest_threat_score, flag_reasons,
+                     crawler_paused, created_at, updated_at)
+                VALUES (?, ?, 0, 0.0, '[]', 0, ?, ?)
+                ON CONFLICT(entity_id) DO UPDATE SET
+                    current_state=excluded.current_state,
+                    flag_count=0,
+                    highest_threat_score=0.0,
+                    flag_reasons='[]',
+                    crawler_paused=0,
+                    updated_at=excluded.updated_at
+                """,
+                (entity_id, STATE_PASSIVE_MONITOR, now, now),
+            )
+            cur.execute(
+                """
+                INSERT INTO state_transition_history
+                    (entity_id, previous_state, new_state, trigger_reason, details, timestamp)
+                VALUES (?, ?, ?, ?, ?, ?)
+                """,
+                (entity_id, previous_state, STATE_PASSIVE_MONITOR, reason,
+                 json.dumps({"flag_count": 0}), now),
+            )
+            conn.commit()
+        self.resume_thread(entity_id)
+        return self.get_entity_state(entity_id)
+
     def transition_state(
         self,
         entity_id: str,

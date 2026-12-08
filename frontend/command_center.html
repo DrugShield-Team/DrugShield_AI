@@ -3,9 +3,10 @@
 <head>
 <meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>DrugShield-AI | Evidence Review</title>
-<link rel="stylesheet" href="/frontend/dashboard.css?v=20261031-admin-station-label-1"><script defer src="/frontend/dashboard.js?v=20261031-admin-station-label-1"></script>
-<link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" />
-<script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+<link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" integrity="sha256-p4NxAoJBhIIN+hmNHrzRCf9tD/miZyoHS5obTRR9BMY=" crossorigin="">
+<link rel="stylesheet" href="/frontend/dashboard.css?v=20261103-ack-overview-2">
+<script defer src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js" integrity="sha256-20nQCchB9co0qIjJZRGuk2/Z9VM+kNiyxNV1lvTlZBo=" crossorigin=""></script>
+<script defer src="/frontend/dashboard.js?v=20261103-ack-overview-2"></script>
 </head>
 <body>
 <section id="login-view" class="login">
@@ -97,7 +98,7 @@
       </article>
       <article class="panel admin-list-panel"><div class="panel-head"><div><h3>Accounts and jurisdictions</h3><small>Environment-configured accounts can be assigned, but not disabled here.</small></div><button id="refresh-reviewers" class="clear-filters" type="button">Refresh</button></div><div class="table-scroll"><table><thead><tr><th>Username</th><th>Station</th><th>Status</th><th>Action</th></tr></thead><tbody id="reviewer-table-body"><tr><td colspan="4" class="empty">Loading accounts…</td></tr></tbody></table></div></article>
     </div>
-    <p class="admin-location-note">Station routing uses only the simulated locality attached to a case. It does not use IP addresses, GPS, or real-world tracking.</p>
+    <p class="admin-location-note">A selected chat locality is used when present; otherwise IP geolocation is an approximate city-level estimate. Browser GPS is shown separately when the visitor allows it.</p>
   </section>
   <footer>DrugShield-AI is a simulation and human-review decision-support prototype. It does not perform live monitoring or law-enforcement dispatch.</footer>
 </main></div>
@@ -137,20 +138,35 @@
           <b id="em-modal-city" class="em-stat-val">—</b>
         </div>
         <div class="em-stat-row">
-          <span class="em-stat-label">GPS Coordinates:</span>
+          <span class="em-stat-label">IP Location Coordinates:</span>
           <code id="em-modal-coords" class="em-stat-val mono">—</code>
         </div>
-        
         <div class="em-stat-row">
-          <span class="em-stat-label">Assigned Precinct:</span>
+          <span class="em-stat-label">Seller / Suspect:</span>
+          <b id="em-modal-seller" class="em-stat-val">—</b>
+        </div>
+        <div class="em-stat-row">
+          <span class="em-stat-label">Seller Coordinates:</span>
+          <code id="em-modal-seller-coords" class="em-stat-val mono">—</code>
+        </div>
+        <div class="em-stat-row">
+          <span class="em-stat-label">Buyer persona pin:</span>
+          <b id="em-modal-buyer" class="em-stat-val">—</b>
+        </div>
+        <div class="em-stat-row">
+          <span class="em-stat-label">Buyer Coordinates:</span>
+          <code id="em-modal-buyer-coords" class="em-stat-val mono">—</code>
+        </div>
+        <div class="em-stat-row">
+          <span class="em-stat-label">Nearest Police Station:</span>
           <b id="em-modal-precinct" class="em-stat-val em-highlight">—</b>
         </div>
         <div class="em-stat-row">
-          <span class="em-stat-label">Haversine Distance:</span>
+          <span class="em-stat-label">Distance to assigned zone:</span>
           <b id="em-modal-dist" class="em-stat-val">—</b>
         </div>
         <div class="em-stat-row">
-          <span class="em-stat-label">Estimated Police ETA:</span>
+          <span class="em-stat-label">Approx. response ETA:</span>
           <span id="em-modal-eta" class="em-eta-badge">—</span>
         </div>
         <div class="em-stat-row">
@@ -161,7 +177,7 @@
 
       <div class="em-map-panel">
         <div class="em-map-titlebar">
-          <span>TACTICAL INTERCEPTION ROUTE MAP</span>
+          <span>LIVE LOCATION MAP · OPENSTREETMAP</span>
           <span class="em-live-beacon">LIVE TELEMETRY</span>
         </div>
         <div id="em-leaflet-map" class="em-leaflet-map"></div>
@@ -169,8 +185,8 @@
     </div>
 
     <div class="em-modal-footer">
-      <a id="em-modal-docket" class="em-docket-btn" href="#" target="_blank">View Official Case Docket (PDF)</a>
-      <button id="em-modal-ack" class="em-ack-btn" type="button">ACKNOWLEDGE & DEPLOY UNITS</button>
+      <a id="em-modal-docket" class="em-docket-btn" href="#" target="_blank" rel="noopener">View Official Case Docket (PDF)</a>
+      <button id="em-modal-ack" class="em-ack-btn" type="button">ACKNOWLEDGE &amp; DEPLOY UNITS</button>
     </div>
   </div>
 </div>

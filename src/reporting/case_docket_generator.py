@@ -1,8 +1,7 @@
 """
 DrugShield AI - Digital Evidence Case Report Generator
 ======================================================
-Compiles consolidated, court-admissible forensic case dockets for law
-enforcement and evaluators from SQLite threat databases.
+Compiles simulation evidence reports for review from the local SQLite databases.
 
 Aggregates:
 1. Case & Tracking Metadata (Case ID, tracking token, chain-of-custody hash)
@@ -29,7 +28,6 @@ logger = logging.getLogger("DrugShield.CaseDocketGenerator")
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 RAW_DB_PATH = PROJECT_ROOT / "data" / "raw" / "threat_events.db"
-STORE_DB_PATH = PROJECT_ROOT / "data" / "runtime" / "drugshield.sqlite3"
 REPORTS_DIR = PROJECT_ROOT / "data" / "reports"
 
 
@@ -201,12 +199,6 @@ def compile_case_docket(token_or_id: Optional[str] = None) -> Dict[str, Any]:
             (token_query, token_query),
         ).fetchone()
 
-    if not hit_row:
-        # Fallback to the latest honeypot tracking hit
-        hit_row = raw_cur.execute(
-            "SELECT * FROM honeypot_tracking_logs ORDER BY created_at DESC, rowid DESC LIMIT 1"
-        ).fetchone()
-
     tracking_token = hit_row["tracking_token"] if hit_row else (token_query or "inv_untracked")
 
     # 2. Resolve Police Dispatch Log
@@ -214,6 +206,45 @@ def compile_case_docket(token_or_id: Optional[str] = None) -> Dict[str, Any]:
         "SELECT * FROM police_dispatch_logs WHERE tracking_token = ? ORDER BY created_at DESC, rowid DESC LIMIT 1",
         (tracking_token,),
     ).fetchone()
+
+    dispatch_details: Dict[str, Any] = {}
+    if dispatch_row:
+        try:
+            dispatch_details = json.loads(dispatch_row["details"] or "{}")
+        except (TypeError, json.JSONDecodeError):
+            pass
+    case_context = dispatch_details.get("case_context") or {}
+    if not case_context.get("conversation_id") or not case_context.get("threshold_message_id"):
+        try:
+            from src.ingestion.smart_honeypot_bot import buyer_bot
+            session_context = next(({
+                key: session.get(key) for key in (
+                    "conversation_id", "channel", "target_sender_id", "target_sender_name",
+                    "recipient_id", "recipient_name", "threshold_message_id",
+                    "threshold_message_text", "threshold_timestamp", "simulated_locality",
+                ) if session.get(key) is not None
+            } for session in buyer_bot.sessions.values() if session.get("token") == tracking_token), {})
+            case_context = {**session_context, **case_context}
+        except Exception:
+            pass
+
+    # Recover token context from the persisted threshold event when the process
+    # has restarted and its in-memory bot session is no longer available.
+    if not case_context.get("conversation_id") or not case_context.get("threshold_message_id"):
+        try:
+            from src.api.app import store
+            with store._connect() as context_conn:
+                context_rows = context_conn.execute(
+                    "SELECT event_json FROM simulation_events ORDER BY received_at DESC LIMIT 5000"
+                ).fetchall()
+            for context_row in context_rows:
+                stored_event = store._decode(context_row["event_json"], "event")
+                stored_context = stored_event.get("honeypot_context") or {}
+                if stored_context.get("tracking_token") == tracking_token:
+                    case_context = {**stored_context, **case_context}
+                    break
+        except Exception as exc:
+            logger.debug("Could not recover persisted docket context for %s: %s", tracking_token, exc)
 
     # 3. Resolve Entity & State Transition History
     trans_rows = raw_cur.execute(
@@ -225,15 +256,14 @@ def compile_case_docket(token_or_id: Optional[str] = None) -> Dict[str, Any]:
         (f"%{tracking_token}%", tracking_token),
     ).fetchall()
 
-    entity_id = None
-    if trans_rows:
-        for tr in trans_rows:
-            if tr["entity_id"] and not tr["entity_id"].startswith("inv_"):
-                entity_id = tr["entity_id"]
-                break
-        if not entity_id:
-            entity_id = trans_rows[0]["entity_id"]
-    elif hit_row:
+    transition_conversations = list(dict.fromkeys(
+        tr["entity_id"] for tr in trans_rows
+        if tr["entity_id"] and not str(tr["entity_id"]).startswith("inv_")
+    ))
+    entity_id = case_context.get("conversation_id") or (transition_conversations[0] if transition_conversations else None)
+    if not entity_id and trans_rows:
+        entity_id = trans_rows[0]["entity_id"]
+    if not entity_id and hit_row:
         entity_id = tracking_token
 
     # Check entity state machine table
@@ -246,20 +276,17 @@ def compile_case_docket(token_or_id: Optional[str] = None) -> Dict[str, Any]:
 
     # 4. Resolve Chat Transcript Evidence from drugshield.sqlite3
     chat_events: List[Dict[str, Any]] = []
-    channel = "whatsapp"
-    target_name = "Suspect Target"
+    channel = case_context.get("channel", "whatsapp")
+    target_name = case_context.get("target_sender_name") or "Suspect Target"
 
-    if STORE_DB_PATH.exists():
-        try:
-            from src.api.app import store
+    try:
+        from src.api.app import store
+        if Path(store.database_path).exists():
             with store._connect() as store_conn:
-                candidate_convs = [entity_id] if entity_id else []
-                # Also try looking up conversation ID from recent simulation_events
-                if not candidate_convs or candidate_convs[0] == tracking_token:
-                    recent_events = store_conn.execute(
-                        "SELECT conversation_id FROM simulation_events ORDER BY received_at DESC LIMIT 10"
-                    ).fetchall()
-                    candidate_convs.extend([r["conversation_id"] for r in recent_events if r["conversation_id"]])
+                candidate_convs = list(dict.fromkeys([
+                    conv for conv in [case_context.get("conversation_id"), entity_id, *transition_conversations]
+                    if conv and conv != tracking_token
+                ]))
 
                 matched_rows = []
                 for conv in candidate_convs:
@@ -273,18 +300,6 @@ def compile_case_docket(token_or_id: Optional[str] = None) -> Dict[str, Any]:
                         matched_rows = rows
                         entity_id = conv
                         break
-
-                if not matched_rows:
-                    # Fallback to the latest active conversation in the database
-                    latest_conv_row = store_conn.execute(
-                        "SELECT conversation_id FROM simulation_events ORDER BY received_at DESC LIMIT 1"
-                    ).fetchone()
-                    if latest_conv_row:
-                        matched_rows = store_conn.execute(
-                            "SELECT channel, message_id, received_at, event_json, analysis_json FROM simulation_events WHERE conversation_id = ? ORDER BY received_at ASC",
-                            (latest_conv_row["conversation_id"],),
-                        ).fetchall()
-                        entity_id = latest_conv_row["conversation_id"]
 
                 for r in matched_rows:
                     channel = r["channel"]
@@ -305,21 +320,27 @@ def compile_case_docket(token_or_id: Optional[str] = None) -> Dict[str, Any]:
                         target_name = s_name
 
                     text_content = ev.get("text", "") or ev.get("message_text", "")
-                    narcotics = an.get("detected_slangs", []) if an else []
-                    risk = an.get("risk_score", 0.0) if an else 0.0
+                    text_analysis = (an.get("text_analysis") or {}) if an else {}
+                    narcotics = (an.get("detected_slangs") or text_analysis.get("detected_slangs", [])) if an else []
+                    risk = text_analysis.get("risk_score", an.get("risk_score", 0.0)) if an else 0.0
+                    threat_evidence = ev.get("threat_evidence") or {}
 
                     chat_events.append({
                         "message_id": r["message_id"],
                         "timestamp": ev.get("timestamp") or r["received_at"],
                         "role": "UNDERCOVER_BUYER" if is_buyer else "SUSPECT_VENDOR",
                         "sender_display_name": s_name,
+                        "sender_id": sender_id,
+                        "recipient_display_name": ev.get("recipient_display_name", ""),
                         "message_text": text_content,
                         "risk_score": float(risk),
                         "narcotics_detected": narcotics,
-                        "is_flagged": bool(risk >= 0.40 or len(narcotics) > 0),
+                        "is_flagged": bool(threat_evidence.get("flagged_status", risk >= 0.40 or len(narcotics) > 0)),
+                        "is_trigger_message": bool(threat_evidence.get("flagged_status", risk >= 0.40 or len(narcotics) > 0)),
+                        "is_threshold_message": r["message_id"] == case_context.get("threshold_message_id"),
                     })
-        except Exception as e:
-            logger.warning(f"Could not extract chat events from store: {e}")
+    except Exception as e:
+        logger.warning(f"Could not extract chat events from store: {e}")
 
     raw_conn.close()
 
@@ -329,14 +350,24 @@ def compile_case_docket(token_or_id: Optional[str] = None) -> Dict[str, Any]:
 
     docket: Dict[str, Any] = {
         "docket_id": docket_id,
-        "classification": "CONFIDENTIAL // LAW ENFORCEMENT SENSITIVE",
-        "jurisdiction": "Central Narcotics Control Bureau & Cyber Cell Command",
+        "classification": "SIMULATION EVIDENCE // REVIEW ONLY",
+        "jurisdiction": "Fictional simulation environment",
         "generated_at": now_iso,
         "metadata": {
             "tracking_token": tracking_token,
             "target_entity_id": entity_id or "UNKNOWN_ENTITY",
             "target_display_name": target_name,
             "channel": channel.upper(),
+            "threshold_sender_name": case_context.get("target_sender_name") or target_name,
+            "threshold_sender_id": case_context.get("target_sender_id"),
+            "threshold_message_id": case_context.get("threshold_message_id"),
+            "threshold_message_text": case_context.get("threshold_message_text"),
+            "conversation_id": case_context.get("conversation_id") or entity_id,
+            "related_participants": sorted({
+                name for msg in chat_events
+                for name in (msg.get("sender_display_name"), msg.get("recipient_display_name"))
+                if name and name not in ("You", "Fictional participant")
+            }),
             "case_status": "ESCALATED_DISPATCH_INITIATED",
             "threat_flag_count": entity_state_row["flag_count"] if entity_state_row else len(chat_events),
             "highest_threat_score": float(entity_state_row["highest_threat_score"]) if entity_state_row else 0.95,
@@ -349,21 +380,23 @@ def compile_case_docket(token_or_id: Optional[str] = None) -> Dict[str, Any]:
                 chat_events,
                 channel=channel,
                 suspect_name=target_name,
+                suspect_phone=case_context.get("target_sender_id") or "+91 98765 43210",
                 case_hash=docket_id,
             ),
         },
         "osint_telemetry": {
             "captured": bool(hit_row is not None),
             "hit_timestamp": hit_row["created_at"] if hit_row else None,
-            "visitor_ip": hit_row["ip"] if hit_row else "127.0.0.1",
-            "country": hit_row["country"] if hit_row else "India",
-            "region": hit_row["region"] if hit_row else "Delhi",
-            "city": hit_row["city"] if hit_row else "New Delhi",
-            "latitude": float(hit_row["latitude"]) if hit_row else 28.6139,
-            "longitude": float(hit_row["longitude"]) if hit_row else 77.2090,
-            "isp": hit_row["isp"] if hit_row else "Broadband / Fiber Local Node",
-            "device_fingerprint_sha256": hit_row["fingerprint_hash"] if hit_row else "PENDING_TELEMETRY_LINK_CLICK",
-            "user_agent": hit_row["user_agent"] if hit_row else "Mozilla/5.0 (Windows NT 10.0; Win64; x64)",
+            "visitor_ip": hit_row["ip"] if hit_row else "Not captured",
+            "is_simulated": bool(hit_row["is_simulated"]) if hit_row and "is_simulated" in hit_row.keys() else None,
+            "country": hit_row["country"] if hit_row else "Not captured",
+            "region": hit_row["region"] if hit_row else "Not captured",
+            "city": hit_row["city"] if hit_row else "Not captured",
+            "latitude": float(hit_row["latitude"]) if hit_row and hit_row["latitude"] is not None else None,
+            "longitude": float(hit_row["longitude"]) if hit_row and hit_row["longitude"] is not None else None,
+            "isp": hit_row["isp"] if hit_row else "Not captured",
+            "device_fingerprint_sha256": hit_row["fingerprint_hash"] if hit_row else "Not captured",
+            "user_agent": hit_row["user_agent"] if hit_row else "Not captured",
             "heuristics": json.loads(hit_row["heuristics"]) if hit_row and hit_row["heuristics"] else {},
             "triangulation_layer": hit_row["triangulation_layer"] if (hit_row and "triangulation_layer" in hit_row.keys() and hit_row["triangulation_layer"]) else "LAYER_1_PASSIVE_IP",
             "accuracy_meters": float(hit_row["accuracy_meters"]) if (hit_row and "accuracy_meters" in hit_row.keys() and hit_row["accuracy_meters"] is not None) else 1500.0,
@@ -396,8 +429,7 @@ def compile_case_docket(token_or_id: Optional[str] = None) -> Dict[str, Any]:
 
 def render_docket_html(docket: Dict[str, Any]) -> str:
     """
-    Renders an official legal/forensic digital evidence document suitable
-    for courtroom presentation or executive evaluation.
+    Renders a printable simulation evidence report for reviewer context.
     """
     meta = docket["metadata"]
     chat = docket["chat_evidence"]
@@ -405,6 +437,9 @@ def render_docket_html(docket: Dict[str, Any]) -> str:
     geo = docket["geospatial_dispatch"]
     docket_id = docket["docket_id"]
     sha256 = docket["evidence_integrity_sha256"]
+    latitude = osint.get("latitude")
+    longitude = osint.get("longitude")
+    coordinate_label = f"{latitude:.5f}, {longitude:.5f}" if latitude is not None and longitude is not None else "Not captured"
 
     # Build transcript rows HTML
     transcript_rows_html = ""
@@ -414,11 +449,15 @@ def render_docket_html(docket: Dict[str, Any]) -> str:
         role_class = "role-buyer" if is_buyer else "role-seller"
         
         slangs_pill = ""
+        if msg.get("is_threshold_message"):
+            slangs_pill = "<span class='pill pill-danger'>Threshold message</span> "
+        elif msg.get("is_trigger_message"):
+            slangs_pill = "<span class='pill pill-warning'>Threshold contributing message</span> "
         if msg["narcotics_detected"]:
-            slangs_pill = f"<span class='pill pill-danger'>Substances: {escape_html(', '.join(msg['narcotics_detected']))}</span>"
+            slangs_pill += f"<span class='pill pill-danger'>Substances: {escape_html(', '.join(msg['narcotics_detected']))}</span>"
         elif msg["risk_score"] >= 0.4:
-            slangs_pill = f"<span class='pill pill-warning'>Risk: {msg['risk_score']:.2f}</span>"
-        else:
+            slangs_pill += f"<span class='pill pill-warning'>Risk: {msg['risk_score']:.2f}</span>"
+        elif not slangs_pill:
             slangs_pill = "<span class='pill pill-neutral'>Routine</span>"
 
         transcript_rows_html += f"""
@@ -515,14 +554,15 @@ def render_docket_html(docket: Dict[str, Any]) -> str:
 </head>
 <body>
     <div class="paper-docket">
+        <div style="background:#fff7ed;border:1px solid #fdba74;color:#9a3412;padding:10px 12px;margin-bottom:18px;border-radius:5px;font-size:11px;font-weight:700;">SIMULATION EVIDENCE ONLY — This report describes fictional test data and does not represent a real person, police dispatch, or verified identity/location.</div>
         <header class="docket-header">
             <div>
                 <div class="seal-title">DRUGSHIELD AI // DECISION-SUPPORT FORENSIC ENGINE</div>
                 <h1 class="agency-name">DIGITAL EVIDENCE CASE DOCKET</h1>
-                <p class="agency-sub">Central Counter-Narcotics & Cyber Command Task Force</p>
+                <p class="agency-sub">Simulation evidence summary for authorized reviewers</p>
             </div>
             <div class="stamp-box">
-                <div class="stamp-title">OFFICIAL RECORD ID</div>
+                <div class="stamp-title">REPORT ID</div>
                 <div class="stamp-id">{docket_id}</div>
                 <div style="font-size: 9.5px; color: #64748b; margin-top: 2px;">{docket['generated_at'][:19]}Z</div>
             </div>
@@ -546,6 +586,22 @@ def render_docket_html(docket: Dict[str, Any]) -> str:
             <div class="meta-item">
                 <span class="meta-label">Triage Status</span>
                 <span class="meta-value"><span class="pill pill-danger">{escape_html(meta['case_status'])}</span></span>
+            </div>
+            <div class="meta-item">
+                <span class="meta-label">Threshold Sender</span>
+                <span class="meta-value">{escape_html(meta.get('threshold_sender_name') or 'Not linked')}</span>
+            </div>
+            <div class="meta-item">
+                <span class="meta-label">Threshold Message ID</span>
+                <span class="meta-value">{escape_html(meta.get('threshold_message_id') or 'Not linked')}</span>
+            </div>
+            <div class="meta-item">
+                <span class="meta-label">Related Conversation Participants</span>
+                <span class="meta-value">{escape_html(', '.join(meta.get('related_participants', [])) or 'Not available')}</span>
+            </div>
+            <div class="meta-item">
+                <span class="meta-label">Threshold Message</span>
+                <span class="meta-value">{escape_html(meta.get('threshold_message_text') or 'Not linked')}</span>
             </div>
         </div>
 
@@ -577,6 +633,7 @@ def render_docket_html(docket: Dict[str, Any]) -> str:
             <!-- SECTION 3: OSINT & Device Telemetry -->
             <div>
                 <div class="section-title"><span class="num">3</span> Passive OSINT & Device Telemetry</div>
+        <p style="font-size:11px;color:#64748b;margin:-6px 0 10px;">Simulation evidence only. IP-derived location is approximate; GPS is shown only when an explicit location event was received. Values marked not captured were unavailable.</p>
                 <div class="panel-box">
                     <div class="kv-row">
                         <span class="kv-key">Triangulation Layer:</span>
@@ -584,11 +641,19 @@ def render_docket_html(docket: Dict[str, Any]) -> str:
                     </div>
                     <div class="kv-row">
                         <span class="kv-key">Source Public IP:</span>
-                        <span class="kv-val" style="font-family: monospace;">{osint['visitor_ip']}</span>
+                        <span class="kv-val" style="font-family: monospace;">{escape_html(osint['visitor_ip'])}</span>
                     </div>
                     <div class="kv-row">
                         <span class="kv-key">Resolved Locality:</span>
-                        <span class="kv-val">{osint['city']}, {osint['region']} ({osint['country']})</span>
+                        <span class="kv-val">{escape_html(osint['city'])}, {escape_html(osint['region'])} ({escape_html(osint['country'])})</span>
+                    </div>
+                    <div class="kv-row">
+                        <span class="kv-key">Recorded Coordinates:</span>
+                        <span class="kv-val">{coordinate_label}</span>
+                    </div>
+                    <div class="kv-row">
+                        <span class="kv-key">Evidence Source:</span>
+                        <span class="kv-val">{'Simulated telemetry' if osint.get('is_simulated') else ('Captured request telemetry' if osint.get('captured') else 'No telemetry captured')}</span>
                     </div>
                     <div class="kv-row">
                         <span class="kv-key">ISP / Provider Node:</span>
@@ -596,7 +661,7 @@ def render_docket_html(docket: Dict[str, Any]) -> str:
                     </div>
                     <div class="kv-row">
                         <span class="kv-key">Device Fingerprint:</span>
-                        <span class="kv-val hash">{osint['device_fingerprint_sha256'][:28]}...</span>
+                        <span class="kv-val hash">{escape_html(osint['device_fingerprint_sha256'][:28])}...</span>
                     </div>
                     <div class="kv-row" style="margin-top: 6px;">
                         <span class="kv-key">Client User-Agent:</span>
@@ -641,7 +706,7 @@ def render_docket_html(docket: Dict[str, Any]) -> str:
             </div>
             <div class="integrity-hash">SHA-256: {sha256}</div>
             <div style="font-size: 10.5px; color: #166534; margin-top: 4px;">
-                Verified tamper-evident record sealed by DrugShield AI forensic auditing pipeline. Admissible under Digital Security and Evidence Act.
+                Simulation report integrity hash. This is not a digital signature or legal certification.
             </div>
         </div>
 

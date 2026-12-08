@@ -14,7 +14,7 @@ import json
 import sqlite3
 import time
 from pathlib import Path
-from typing import Dict, Any, Optional
+from typing import Dict, Any, Optional,List
 
 try:
     from dotenv import load_dotenv
@@ -262,8 +262,10 @@ class PostgresClient:
         country = hit_data.get("country", "")
         region = hit_data.get("region", "")
         city = hit_data.get("city", "")
-        lat = float(hit_data.get("latitude") or 0.0)
-        lon = float(hit_data.get("longitude") or 0.0)
+        raw_lat = hit_data.get("latitude")
+        raw_lon = hit_data.get("longitude")
+        lat = float(raw_lat) if raw_lat is not None else None
+        lon = float(raw_lon) if raw_lon is not None else None
         isp = hit_data.get("isp", "")
         fp_hash = hit_data.get("fingerprint_hash", "")
         ua = hit_data.get("user_agent", "")
@@ -332,8 +334,10 @@ class PostgresClient:
         alert_id = alert.get("id") or f"disp_{int(time.time()*1000)}"
         token = alert.get("tracking_token", "")
         coords = alert.get("target_coordinates") or {}
-        lat = float(coords.get("latitude") or 0.0)
-        lon = float(coords.get("longitude") or 0.0)
+        raw_lat = coords.get("latitude")
+        raw_lon = coords.get("longitude")
+        lat = float(raw_lat) if raw_lat is not None else None
+        lon = float(raw_lon) if raw_lon is not None else None
         assigned = alert.get("assigned_precinct") or {}
         p_id = assigned.get("precinct_id", "")
         p_name = assigned.get("name", "")
