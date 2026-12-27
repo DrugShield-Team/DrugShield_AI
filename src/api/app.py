@@ -539,7 +539,27 @@ async def receive_simulation_event(
             threat_score = min(1.0, threat_score + 0.35)
 
         detected_slangs = list(analysis.get("text_analysis", {}).get("detected_slangs", []))
-        text_lower = (event.text or "").lower()
+        for qr_item in analysis.get("qr_payload_text_analysis", []):
+            for s in qr_item.get("text_analysis", {}).get("detected_slangs", []):
+                if s not in detected_slangs:
+                    detected_slangs.append(s)
+
+        # Combine message text and any decoded QR payloads (normalizing +, _, ? as spaces)
+        combined_texts = [event.text or ""]
+        qr_detected_any = False
+        for qr_scan in analysis.get("qr_scans", []):
+            if qr_scan.get("qr_detected") and (qr_scan.get("payload_raw") or qr_scan.get("all_decoded_codes")):
+                qr_detected_any = True
+            if isinstance(qr_scan.get("payload_raw"), str):
+                combined_texts.append(qr_scan["payload_raw"])
+        for qr_item in analysis.get("qr_payload_text_analysis", []):
+            norm = qr_item.get("text_analysis", {}).get("normalized_text")
+            if isinstance(norm, str):
+                combined_texts.append(norm)
+            elif isinstance(qr_item.get("payload"), str):
+                combined_texts.append(qr_item["payload"])
+        text_lower = re.sub(r"[+_&?=/]+", " ", " ".join(combined_texts).lower())
+
         illicit_check_terms = [
             "weed", "coke", "mdma", "chitta", "hash", "m-cat", "mcat", "meow meow",
             "meow", "mephedrone", "lsd", "acid", "blotter", "stamps", "stamp",
@@ -552,6 +572,14 @@ async def receive_simulation_event(
             t for t in illicit_check_terms
             if re.search(rf"\b{re.escape(t)}\b", text_lower)
         ]
+
+        # Extract real VPA/UPI candidates from message text and decoded QR payloads
+        extracted_vp_ids = [
+            str(item.get("candidate"))
+            for item in analysis.get("vpa_candidates", [])
+            if isinstance(item, dict) and item.get("candidate")
+        ]
+
         if found_terms:
             for t in found_terms:
                 if t not in detected_slangs:
@@ -560,6 +588,14 @@ async def receive_simulation_event(
             is_threat_flag = True
         else:
             is_threat_flag = bool(raw_policy.get("review_required") or len(detected_slangs) > 0 or correlation_res.get("cross_platform_correlated"))
+
+        # Boost score slightly when a decoded QR code also carried an image score
+        max_img_prob = max(
+            (float(img.get("drug_related_probability") or 0.0) for img in analysis.get("image_classification", []) if isinstance(img, dict)),
+            default=0.0,
+        )
+        if max_img_prob >= 0.85 and is_threat_flag:
+            threat_score = max(threat_score, round(max_img_prob, 2))
 
         try:
             postgres_client.push_threat_record({
@@ -571,7 +607,7 @@ async def receive_simulation_event(
                 "threat_score": threat_score,
                 "flagged_status": is_threat_flag,
                 "extracted_entities": {
-                    "upi_ids": analysis.get("financial_entities", {}).get("upi_ids", []),
+                    "upi_ids": extracted_vp_ids,
                     "bank_accounts": analysis.get("financial_entities", {}).get("bank_accounts", []),
                 },
                 "detected_drugs": detected_slangs,
@@ -591,7 +627,7 @@ async def receive_simulation_event(
                 "threat_score": threat_score,
                 "flagged_status": is_threat_flag,
                 "extracted_entities": {
-                    "upi_ids": analysis.get("financial_entities", {}).get("upi_ids", []),
+                    "upi_ids": extracted_vp_ids,
                     "bank_accounts": analysis.get("financial_entities", {}).get("bank_accounts", []),
                     "narcotics_detected": detected_slangs,
                 },
@@ -606,9 +642,10 @@ async def receive_simulation_event(
             "chat_id": event.conversation_id,
             "threat_score": threat_score,
             "flagged_status": is_threat_flag,
+            "qr_scan": {"qr_detected": qr_detected_any},
             "extracted_entities": {
                 "narcotics_detected": detected_slangs,
-                "upi_ids": analysis.get("financial_entities", {}).get("upi_ids", []),
+                "upi_ids": extracted_vp_ids,
                 "bank_accounts": analysis.get("financial_entities", {}).get("bank_accounts", []),
             },
             "nlp_analysis": {"solicitation_intent": is_threat_flag}
@@ -720,7 +757,7 @@ async def receive_simulation_event(
     event_dict["threat_evidence"] = {
         "flagged_status": bool(is_threat_flag),
         "threat_score": float(threat_score),
-        "detected_terms": list(analysis.get("text_analysis", {}).get("detected_slangs", [])),
+        "detected_terms": list(detected_slangs) if not is_analyst_sender else list(analysis.get("text_analysis", {}).get("detected_slangs", [])),
         "review_reasons": public_policy.get("reasons", []),
     }
     # Persist the token-to-conversation link with the threshold event. The bot

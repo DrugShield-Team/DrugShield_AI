@@ -38,7 +38,10 @@ const MEDIA_STORE = 'images';
 const viteEnvironment = (import.meta as ImportMeta & {
   env?: { VITE_DRUGSHIELD_API_URL?: string };
 }).env;
-const ANALYSIS_API = viteEnvironment?.VITE_DRUGSHIELD_API_URL ?? 'http://127.0.0.1:8000';
+const DEFAULT_ANALYSIS_API = typeof window !== 'undefined'
+  ? `${window.location.protocol === 'https:' ? 'https' : 'http'}://${window.location.hostname === 'localhost' ? 'localhost' : '127.0.0.1'}:8000`
+  : 'http://127.0.0.1:8000';
+const ANALYSIS_API = viteEnvironment?.VITE_DRUGSHIELD_API_URL ?? DEFAULT_ANALYSIS_API;
 
 export type AnalysisSubmissionResult = {
   review_required: boolean;
@@ -90,10 +93,17 @@ export async function submitMessageForAnalysis(input: {
   input.attachments.forEach((attachment) => {
     body.append('files', attachment.blob, attachment.name);
   });
-  const response = await fetch(`${ANALYSIS_API}/api/v1/simulation-events`, {
-    method: 'POST',
-    body,
-  });
+  let response: Response;
+  try {
+    response = await fetch(`${ANALYSIS_API}/api/v1/simulation-events`, {
+      method: 'POST',
+      body,
+    });
+  } catch {
+    throw new Error(
+      `Cannot reach DrugShield API at ${ANALYSIS_API}. Make sure the backend is running (python main.py or uvicorn src.api.app:app --host 127.0.0.1 --port 8000), check .env DRUGSHIELD_CORS_ORIGINS, and try again.`
+    );
+  }
   if (!response.ok) {
     const error = await response.json().catch(() => null);
     throw new Error(error?.detail?.error ?? error?.detail ?? `Analysis API returned HTTP ${response.status}`);

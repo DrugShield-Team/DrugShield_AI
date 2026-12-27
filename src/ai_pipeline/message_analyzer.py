@@ -98,10 +98,13 @@ def analyze_message(
             continue
         qr_results.append(qr_result)
         payloads = []
-        if isinstance(qr_result.get("payload_raw"), str):
+        seen_payloads = set()
+        if isinstance(qr_result.get("payload_raw"), str) and qr_result["payload_raw"] not in seen_payloads:
+            seen_payloads.add(qr_result["payload_raw"])
             payloads.append(qr_result["payload_raw"])
         for decoded in qr_result.get("all_decoded_codes", []):
-            if isinstance(decoded, dict) and isinstance(decoded.get("payload"), str):
+            if isinstance(decoded, dict) and isinstance(decoded.get("payload"), str) and decoded["payload"] not in seen_payloads:
+                seen_payloads.add(decoded["payload"])
                 payloads.append(decoded["payload"])
 
         for payload in payloads:

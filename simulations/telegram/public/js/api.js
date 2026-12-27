@@ -1,8 +1,19 @@
 /** Send newly composed Telegram simulation events to the local analysis API. */
 window.SimulatorAPI = (function () {
-  const API_BASE = window.DRUGSHIELD_API_URL || "http://127.0.0.1:8000";
+  const DEFAULT_API = `${window.location.protocol === "https:" ? "https" : "http"}://${window.location.hostname === "localhost" ? "localhost" : "127.0.0.1"}:8000`;
+  const API_BASE = window.DRUGSHIELD_API_URL || DEFAULT_API;
   const LOCAL_BASE = "";
   const resetConversations = new Set();
+
+  async function apiFetch(url, options) {
+    try {
+      return await fetch(url, options);
+    } catch (err) {
+      throw new Error(
+        `Cannot reach DrugShield API at ${API_BASE}. Make sure the backend is running (python main.py or uvicorn src.api.app:app --host 127.0.0.1 --port 8000), check .env DRUGSHIELD_CORS_ORIGINS, and try again.`
+      );
+    }
+  }
 
   async function ingestMessage(data) {
     const conversationId = String(data.chat_id || "telegram-conversation");
@@ -36,7 +47,7 @@ window.SimulatorAPI = (function () {
     }
     if (file) form.append("files", file, file.name || "attachment");
 
-    const response = await fetch(`${API_BASE}/api/v1/simulation-events`, { method: "POST", body: form });
+    const response = await apiFetch(`${API_BASE}/api/v1/simulation-events`, { method: "POST", body: form });
     const result = await response.json().catch(() => ({}));
     if (!response.ok) {
       const detail = typeof result.detail === "string" ? result.detail : result.detail?.error;
@@ -67,7 +78,7 @@ window.SimulatorAPI = (function () {
   async function resetThreshold(channel, conversationId) {
     const key = `${channel}:${conversationId}`;
     if (resetConversations.has(key)) return { status: "already_reset" };
-    const response = await fetch(`${API_BASE}/api/v1/simulation-state/reset`, {
+    const response = await apiFetch(`${API_BASE}/api/v1/simulation-state/reset`, {
       method: "POST", headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ channel, conversation_id: String(conversationId) })
     });
