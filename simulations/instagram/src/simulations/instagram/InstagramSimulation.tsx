@@ -11,6 +11,7 @@ import {
   loadStoredAttachment,
   prepareAttachment,
   removeConversation,
+  resetConversationThreshold,
   saveConversations,
   submitMessageForAnalysis,
   sendMessage as sendLocalMessage,
@@ -156,6 +157,9 @@ export default function InstagramSimulation() {
 
   function handleResetSimulation() {
     if (window.confirm('Reset Instagram chat history to a clean, fresh simulation?')) {
+      conversations.forEach((conversation) => {
+        void resetConversationThreshold(conversation.id);
+      });
       clearLocalData();
       const fresh = createStarterConversations();
       setConversations(fresh);
@@ -244,6 +248,8 @@ export default function InstagramSimulation() {
 
     // 2. Check if Smart Buyer Bot triggered an automated honeypot or follow-up response
     const smartBot = result?.smart_bot;
+    const initialDelayMs = ((smartBot?.initial_delay_seconds || smartBot?.delay_seconds) || 5) * 1000;
+    const delayMs = (smartBot?.delay_seconds || 5) * 1000;
     if (smartBot?.initial_confirmation_prompt && currentSpeaker === 0) {
       setTimeout(() => {
         const initMessage: Message = {
@@ -254,9 +260,7 @@ export default function InstagramSimulation() {
           origin: 'user',
         };
         setConversations((current) => appendMessagesToConversation(current, currentActiveId, [initMessage]));
-        setSpeaker(0);
 
-        const delayMs = (smartBot.delay_seconds || 5) * 1000;
         setTimeout(() => {
           const followMessage: Message = {
             id: 'bot-link-' + Date.now(),
@@ -266,9 +270,8 @@ export default function InstagramSimulation() {
             origin: 'user',
           };
           setConversations((current) => appendMessagesToConversation(current, currentActiveId, [followMessage]));
-          setSpeaker(0);
         }, delayMs);
-      }, 700);
+      }, initialDelayMs);
     } else {
       const botText = result?.bot_response || smartBot?.dispatched_message;
       if (botText && currentSpeaker === 0) {
@@ -281,8 +284,7 @@ export default function InstagramSimulation() {
             origin: 'user',
           };
           setConversations((current) => appendMessagesToConversation(current, currentActiveId, [botMessage]));
-          setSpeaker(0);
-        }, 700);
+        }, initialDelayMs);
       }
     }
   }
@@ -450,7 +452,7 @@ export default function InstagramSimulation() {
             <div ref={messageEnd} />
           </div>
           <div className="composer-wrap">
-            <div className="speaker-row"><label htmlFor="speaker-select">Sending as</label><select id="speaker-select" value={speaker} onChange={(event) => setSpeaker(Number(event.target.value) as 0 | 1)}><option value={0}>{active.people[0]} (Target/Dealer)</option><option value={1}>{active.people[1] === 'You' ? 'Undercover Buyer (You)' : `${active.people[1]} (Undercover Buyer)`}</option></select><span>· Auto-shifts turn after each message</span></div>
+            <div className="speaker-row"><label htmlFor="speaker-select">Sending as</label><select id="speaker-select" value={speaker} onChange={(event) => setSpeaker(Number(event.target.value) as 0 | 1)}><option value={0}>{active.people[0]} (Target/Dealer)</option><option value={1}>{active.people[1] === 'You' ? 'Undercover Buyer (You)' : `${active.people[1]} (Undercover Buyer)`}</option></select><span>· Switch sender anytime</span></div>
             {emojiPickerOpen && <div className="emoji-picker-popover"><EmojiPicker className="emoji-picker-widget" width="100%" height={390} colorScheme={theme} previewConfig={{ showPreview: false }} onEmojiClick={({ emoji }) => addEmoji(emoji)} /></div>}
             {pendingAttachments.length > 0 && <div className="attachment-previews" aria-label="Attachments ready to send">{pendingAttachments.map((attachment) => <div className={`attachment-preview attachment-preview--${attachment.kind}`} key={attachment.id}><div className="attachment-preview-media">{attachment.kind === 'image' ? <img src={attachment.previewUrl} alt={`Preview of ${attachment.name}`} /> : <><Icon name={attachment.kind === 'audio' ? 'mic' : 'attachment'} size={22} /><small>{attachment.kind === 'audio' ? 'Audio' : 'Document'}</small></>}</div><span title={attachment.name}>{attachment.name}</span><button type="button" aria-label={`Remove ${attachment.name}`} onClick={() => removePendingAttachment(attachment.id)}><Icon name="close" size={15} /></button></div>)}</div>}
             <input ref={imageInput} className="sr-only" type="file" accept="image/*" multiple aria-label="Choose images from your device" onChange={(event) => handleAttachmentSelection(event, 'images')} />

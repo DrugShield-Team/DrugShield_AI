@@ -4,6 +4,7 @@
   const state = { user:null, cases:[], selected:null, dispatches:[], hits:[], caseSeen:new Set(), hasLoadedCases:false, timer:null, dispatchSocket:null, dispatchReconnectTimer:null, dispatchMap:null, dispatchMapTiles:null, dispatchMapLayers:null, prefs:loadPreferences(), setGraphMotion:null, view:'overview' };
   let dispatchAudioContext=null;
   const dispatchesWithBeep=new Set();
+  const thresholdAlerts=[];
   const esc = v => String(v ?? '').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
   const when = v => { const d=new Date(v); return v && !Number.isNaN(d.valueOf()) ? d.toLocaleString() : '—'; };
   const channel = v => ({instagram:'Instagram',telegram:'Telegram',whatsapp:'WhatsApp'}[v] || v || 'Unknown');
@@ -93,26 +94,89 @@
       const AudioContext=window.AudioContext||window.webkitAudioContext;
       if(!AudioContext)return;
       dispatchAudioContext=dispatchAudioContext||new AudioContext();
-      if(dispatchAudioContext.state==='suspended')dispatchAudioContext.resume().catch(()=>{});
+      if(dispatchAudioContext.state==='suspended'){
+        dispatchAudioContext.resume().catch(()=>{});
+      }
+      if(dispatchAudioContext.state==='running'){
+        document.removeEventListener('pointerdown',primeDispatchAudio);
+        document.removeEventListener('keydown',primeDispatchAudio);
+      }
     }catch{}
   }
-  document.addEventListener('pointerdown',primeDispatchAudio,{once:true});
-  document.addEventListener('keydown',primeDispatchAudio,{once:true});
-  function playDispatchAlertSound(){
+  document.addEventListener('pointerdown',primeDispatchAudio);
+  document.addEventListener('keydown',primeDispatchAudio);
+  function playDispatchAlertSound(doubleTone=true){
     try{
       const AudioContext=window.AudioContext||window.webkitAudioContext;
       if(!AudioContext)return;
       const context=dispatchAudioContext||new AudioContext();
       dispatchAudioContext=context;
-      const start=context.currentTime+.02,oscillator=context.createOscillator(),gain=context.createGain();
-      oscillator.type='sine';oscillator.frequency.setValueAtTime(880,start);
-      gain.gain.setValueAtTime(.0001,start);
-      gain.gain.linearRampToValueAtTime(.18,start+.015);
-      gain.gain.setValueAtTime(.18,start+.12);
-      gain.gain.linearRampToValueAtTime(.0001,start+.2);
-      oscillator.connect(gain);gain.connect(context.destination);oscillator.start(start);oscillator.stop(start+.21);
-      if(context.state==='suspended')context.resume().catch(()=>{});
+      const scheduleTones=()=>{
+        const playTone=(offset,freq)=>{
+          const start=context.currentTime+offset,oscillator=context.createOscillator(),gain=context.createGain();
+          oscillator.type=doubleTone?'triangle':'sine';oscillator.frequency.setValueAtTime(freq,start);
+          gain.gain.setValueAtTime(.0001,start);
+          gain.gain.linearRampToValueAtTime(.25,start+.015);
+          gain.gain.setValueAtTime(.25,start+.14);
+          gain.gain.linearRampToValueAtTime(.0001,start+.23);
+          oscillator.connect(gain);gain.connect(context.destination);oscillator.start(start);oscillator.stop(start+.25);
+        };
+        playTone(.01,880);
+        if(doubleTone){playTone(.28,1100);playTone(.55,880);}
+      };
+      if(context.state==='running'){
+        scheduleTones();
+      }else{
+        // Only schedule once running so a suspended context never replays stale tones on Acknowledge
+        context.resume().then(()=>{
+          if(context.state==='running')scheduleTones();
+        }).catch(()=>{});
+      }
     }catch{}
+  }
+  function renderThresholdAlertQueue(){
+    const backdrop=$('#threshold-alert-backdrop'),list=$('#th-alert-list');
+    if(!backdrop||!list)return;
+    if(!thresholdAlerts.length){backdrop.classList.add('hidden');return;}
+    // Strict FIFO order: always show the earliest triggered platform first
+    const item=thresholdAlerts[0];
+    const remaining=thresholdAlerts.length-1;
+    const ackBtn=$('#th-modal-ack');
+    if(ackBtn)ackBtn.textContent=remaining>0?'ACKNOWLEDGE & SHOW NEXT ('+remaining+')':'ACKNOWLEDGE';
+    list.innerHTML=
+      '<div style="background:rgba(15,23,42,.75);border:1px solid #d14b58;border-radius:6px;padding:12px 14px;display:grid;gap:6px;font-size:12.5px;">'+
+      '<div style="display:flex;justify-content:space-between;gap:8px;align-items:center;">'+
+      '<strong style="color:#ff8f96;">'+esc(channel(item.channel))+' · '+esc(item.sender_display_name||item.entity_id||'Target')+'</strong>'+
+      '<span style="font-size:11px;color:#fde68a;font-weight:700;">'+esc((item.flag_count||4)+'/'+(item.threshold_required||4))+' flagged</span></div>'+
+      '<div style="color:#cbd5e1;">Locality: <b>'+esc(item.simulated_locality||'Unassigned')+'</b> · Station: <b>'+esc(item.jurisdiction||'Unassigned')+'</b> · Risk: <b>'+esc(item.threat_score??'—')+'</b></div>'+
+      (item.message_text?'<div style="color:#e2e8f0;background:rgba(30,41,59,.8);padding:6px 8px;border-radius:4px;">&ldquo;'+esc(item.message_text)+'&rdquo;</div>':'')+
+      '<div style="color:#94a3b8;font-size:11px;">Case: <code>'+esc(item.case_id?String(item.case_id).slice(0,12):'queued')+'</code> · Token: <code>'+esc(item.tracking_token||'—')+'</code></div>'+
+      (remaining>0?'<div style="color:#fde68a;font-size:11px;font-weight:600;">Queue order: Next alert waiting — '+thresholdAlerts.slice(1).map(next=>esc(channel(next.channel)+' ('+(next.sender_display_name||next.entity_id||'Target')+')')).join(', ')+'</div>':'')+
+      '</div>';
+    $('#th-modal-title').textContent=remaining>0
+      ?'4 FLAGGED MESSAGES REACHED (1 OF '+thresholdAlerts.length+')'
+      :'4 FLAGGED MESSAGES REACHED';
+    backdrop.classList.remove('hidden');
+    $('#th-modal-close')?.focus();
+  }
+  function showThresholdAlert(payload){
+    const key=payload.case_id||payload.tracking_token||(payload.channel+':'+payload.entity_id+':'+Date.now());
+    if(thresholdAlerts.some(item=>item._key===key))return;
+    const wasEmpty=thresholdAlerts.length===0;
+    // Append to the back of the queue so triggers appear in strict first-come order
+    thresholdAlerts.push({...payload,_key:key});
+    renderThresholdAlertQueue();
+    if(wasEmpty)playDispatchAlertSound(true);
+  }
+  function closeThresholdAlert(){
+    // Dismiss the current (first) alert and immediately pop up the next queued one
+    thresholdAlerts.shift();
+    if(thresholdAlerts.length>0){
+      renderThresholdAlertQueue();
+      playDispatchAlertSound(true);
+    }else{
+      $('#threshold-alert-backdrop')?.classList.add('hidden');
+    }
   }
   function showDispatchAlert(data,shouldBeep=false){
     const backdrop=$('#emergency-modal-backdrop');
@@ -140,12 +204,12 @@
     $('#em-modal-role').textContent=data.assigned_role||'PRIMARY DISPATCH RECOMMENDED';
     const reportToken=encodeURIComponent(token);
     $('#em-modal-docket').href=`/api/v1/cases/${reportToken}/report`;
-    backdrop.classList.remove('hidden');
-    renderDispatchMap(data,latitude,longitude,hasCoordinates);
     if(shouldBeep&&token!=='—'&&!dispatchesWithBeep.has(token)){
       dispatchesWithBeep.add(token);
-      playDispatchAlertSound();
+      playDispatchAlertSound(true);
     }
+    backdrop.classList.remove('hidden');
+    renderDispatchMap(data,latitude,longitude,hasCoordinates);
     $('#em-modal-close').focus();
   }
   function closeDispatchAlert(){
@@ -161,8 +225,19 @@
       try{
         const payload=JSON.parse(event.data);
         if(payload.event==='POLICE_DISPATCH_ALERT'&&payload.is_primary&&payload.data){
-          const phishingLinkClick=payload.data.triangulation_layer==='LAYER_1_PASSIVE_IP';
-          showDispatchAlert(payload.data,phishingLinkClick);
+          showDispatchAlert(payload.data,true);
+          refresh();
+        } else if(payload.event==='THREAT_THRESHOLD_BREACHED'){
+          // Keep deploy alert as the primary pop-up; queue flagged case quietly in background
+          toast('4 flagged messages on '+channel(payload.channel)+' ('+(payload.sender_display_name||payload.entity_id||'target')+') — added to Case Queue.');
+          refresh();
+        } else if(payload.event==='SIMULATION_RESET'){
+          closeDispatchAlert();
+          thresholdAlerts.length=0;
+          $('#threshold-alert-backdrop')?.classList.add('hidden');
+          $('#emergency-dispatch-banner')?.classList.add('hidden');
+          toast(payload.message||'Simulation environment reset.');
+          refresh();
         }
       }catch{}
     };
@@ -214,6 +289,30 @@
   });
   $('#settings-signout').addEventListener('click',signOut);
   $('#em-modal-close').addEventListener('click',closeDispatchAlert);
+  $('#em-modal-case-queue')?.addEventListener('click',()=>{
+    closeDispatchAlert();
+    setDashboardView('case-queue',{push:true,scroll:true});
+    refresh();
+  });
+  $('#th-modal-close')?.addEventListener('click',closeThresholdAlert);
+  $('#th-modal-ack')?.addEventListener('click',closeThresholdAlert);
+  $('#th-modal-view-cases')?.addEventListener('click',()=>{closeThresholdAlert();setDashboardView('case-queue',{push:true,scroll:true});refresh();});
+  $('#threshold-alert-backdrop')?.addEventListener('click',event=>{if(event.target===$('#threshold-alert-backdrop'))closeThresholdAlert();});
+  $('#em-dismiss-btn')?.addEventListener('click',()=>$('#emergency-dispatch-banner')?.classList.add('hidden'));
+  $('#reset-all-button')?.addEventListener('click',async()=>{
+    if(!window.confirm('Reset all simulation databases, smart bot sessions, and chat logs?'))return;
+    const button=$('#reset-all-button');if(button)button.disabled=true;
+    try{
+      await api('/api/v1/simulation/reset',{method:'POST',body:'{}'});
+      state.caseSeen=new Set();state.selected=null;
+      $('#case-detail').innerHTML='<div class="empty">Select a case to inspect its report and evidence.</div>';
+      closeDispatchAlert();
+      $('#emergency-dispatch-banner')?.classList.add('hidden');
+      await refresh();
+      toast('Simulation environment reset.');
+    }catch(e){toast(e.message);}
+    finally{if(button)button.disabled=false;}
+  });
   $('#em-modal-ack').addEventListener('click',async()=>{
     const token=$('#em-modal-token').textContent.trim();
     if(!token||token==='—'){toast('This alert has no tracking token.');return;}
@@ -228,7 +327,10 @@
     finally{button.disabled=false;}
   });
   $('#emergency-modal-backdrop').addEventListener('click',event=>{if(event.target===$('#emergency-modal-backdrop'))closeDispatchAlert();});
-  document.addEventListener('keydown',event=>{if(event.key==='Escape'&&!$('#emergency-modal-backdrop').classList.contains('hidden'))closeDispatchAlert();});
+  document.addEventListener('keydown',event=>{
+    if(event.key==='Escape'&&!$('#emergency-modal-backdrop').classList.contains('hidden'))closeDispatchAlert();
+    if(event.key==='Escape'&&!$('#threshold-alert-backdrop')?.classList.contains('hidden'))closeThresholdAlert();
+  });
   document.querySelectorAll('[data-open-settings]').forEach(button=>button.addEventListener('click',()=>$('#settings-dialog').showModal()));
   $('#settings-dialog').addEventListener('click',event=>{if(event.target===$('#settings-dialog'))$('#settings-dialog').close();});
   $('#settings-theme').addEventListener('change',event=>updatePreference('theme',event.target.value));
@@ -326,8 +428,9 @@
       state.cases=results[0].value.cases||[];renderCases();renderMetrics();renderAnalytics();
       const nextSeen=new Set(state.cases.map(item=>item.case_id));
       if(state.hasLoadedCases){
-        const added=state.cases.find(item=>!state.caseSeen.has(item.case_id));
-        if(added){const summary=added.summary||{};toast('New simulated case for '+(summary.jurisdiction||state.user.station||'review')+' · '+channel(summary.channel)+'.');}
+        const added=state.cases.filter(item=>!state.caseSeen.has(item.case_id));
+        if(added.length===1){const summary=added[0].summary||{};toast('New simulated case for '+(summary.jurisdiction||state.user.station||'review')+' · '+channel(summary.channel)+'.');}
+        else if(added.length>1){const channels=[...new Set(added.map(item=>channel((item.summary||{}).channel)))].join(', ');toast(added.length+' new simulated cases triggered across '+channels+'.');}
       }
       state.caseSeen=nextSeen;state.hasLoadedCases=true;
     }

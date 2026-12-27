@@ -6,7 +6,7 @@
 <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" integrity="sha256-p4NxAoJBhIIN+hmNHrzRCf9tD/miZyoHS5obTRR9BMY=" crossorigin="">
 <link rel="stylesheet" href="/frontend/dashboard.css?v=20261103-ack-overview-2">
 <script defer src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js" integrity="sha256-20nQCchB9co0qIjJZRGuk2/Z9VM+kNiyxNV1lvTlZBo=" crossorigin=""></script>
-<script defer src="/frontend/dashboard.js?v=20261103-ack-overview-2"></script>
+<script defer src="/frontend/dashboard.js?v=20261227-instant-sound-4"></script>
 </head>
 <body>
 <section id="login-view" class="login">
@@ -186,7 +186,27 @@
 
     <div class="em-modal-footer">
       <a id="em-modal-docket" class="em-docket-btn" href="#" target="_blank" rel="noopener">View Official Case Docket (PDF)</a>
+      <button id="em-modal-case-queue" class="em-docket-btn" type="button" style="cursor:pointer;">Open Case Queue</button>
       <button id="em-modal-ack" class="em-ack-btn" type="button">ACKNOWLEDGE &amp; DEPLOY UNITS</button>
+    </div>
+  </div>
+</div>
+
+<div id="threshold-alert-backdrop" class="emergency-modal-backdrop hidden" role="alertdialog" aria-modal="true" aria-labelledby="th-modal-title">
+  <div class="emergency-modal-window" style="width: min(560px, 95vw);">
+    <div class="em-modal-header">
+      <div class="em-header-left">
+        <span class="em-alert-badge">THRESHOLD ALERT // SMART BUYER BOT ENGAGED</span>
+        <h2 id="th-modal-title">4 FLAGGED MESSAGES REACHED</h2>
+      </div>
+      <button id="th-modal-close" class="em-close-btn" type="button" aria-label="Dismiss Threshold Alert" title="Close">X</button>
+    </div>
+    <div style="padding: 14px 16px; display: grid; gap: 10px;">
+      <div id="th-alert-list" style="display: grid; gap: 8px; max-height: 55vh; overflow-y: auto;"></div>
+    </div>
+    <div class="em-modal-footer">
+      <button id="th-modal-view-cases" class="em-docket-btn" type="button" style="cursor:pointer;">Open Case Queue</button>
+      <button id="th-modal-ack" class="em-ack-btn" type="button">ACKNOWLEDGE</button>
     </div>
   </div>
 </div>

@@ -1,4 +1,4 @@
-﻿/** Send newly composed Telegram simulation events to the local analysis API. */
+/** Send newly composed Telegram simulation events to the local analysis API. */
 window.SimulatorAPI = (function () {
   const API_BASE = window.DRUGSHIELD_API_URL || "http://127.0.0.1:8000";
   const LOCAL_BASE = "";
@@ -93,5 +93,19 @@ window.SimulatorAPI = (function () {
     }
   }
 
-  return { ingestMessage, getBootstrapData, createChat, getEngineStatus, resetThreshold, showAnalysisResult };
+  async function registerContact(contactData) {
+    try {
+      const response = await fetch(`${API_BASE}/api/v1/simulation/contacts`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(contactData)
+      });
+      return response.ok ? await response.json() : null;
+    } catch (err) {
+      console.warn("[SimulatorAPI] Failed to register contact with backend:", err);
+      return null;
+    }
+  }
+
+  return { ingestMessage, getBootstrapData, createChat, getEngineStatus, resetThreshold, showAnalysisResult, registerContact };
 })();

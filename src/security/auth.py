@@ -117,6 +117,7 @@ def configured_users() -> dict[str, dict]:
                         "username": uname,
                         "roles": roles or ["admin", "reviewer"],
                         "password_hash": eu.get("password_hash"),
+                        "station": eu.get("station"),
                     }
     except Exception:
         pass

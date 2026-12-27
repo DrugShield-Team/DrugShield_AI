@@ -200,6 +200,9 @@ document.addEventListener("DOMContentLoaded", async () => {
   const drawerTogglePersona = document.getElementById("drawerTogglePersona");
   const drawerPersonaText = document.getElementById("drawerPersonaText");
   const drawerUserName = document.getElementById("drawerUserName");
+  const btnSenderSwitch = document.getElementById("tgBtnSenderSwitch");
+  const senderModeIndicator = document.getElementById("tgSenderModeIndicator");
+  const drawerNightMode = document.getElementById("drawerNightMode");
 
   // Emoji Elements
   const btnEmoji = document.getElementById("tgBtnEmoji");
@@ -321,18 +324,29 @@ document.addEventListener("DOMContentLoaded", async () => {
     tgMoreDropdown.classList.toggle("active");
   });
 
-  function togglePersona() {
-    isAnalystMode = !isAnalystMode;
-    playClick();
+  function updatePersonaUI() {
     if (isAnalystMode) {
       drawerUserName.textContent = "Cyber OSINT Analyst (Self)";
       drawerPersonaText.textContent = "Switch to Suspect View";
       menuTogglePersona.textContent = "Switch to Suspect View";
+      if (senderModeIndicator) senderModeIndicator.textContent = "💬";
+      if (btnSenderSwitch) btnSenderSwitch.title = "Current: Outgoing from You [Press Alt+S to switch]";
+      if (messageInput) messageInput.placeholder = "Write a message (Outgoing from You)...";
     } else {
-      drawerUserName.textContent = "Aryan (Target Suspect)";
+      const targetName = currentChat ? currentChat.title : "Target Suspect";
+      drawerUserName.textContent = `${targetName} (Target Suspect)`;
       drawerPersonaText.textContent = "Switch to Analyst View";
       menuTogglePersona.textContent = "Switch to Analyst View";
+      if (senderModeIndicator) senderModeIndicator.textContent = "👤";
+      if (btnSenderSwitch) btnSenderSwitch.title = `Current: Incoming from ${targetName} [Press Alt+S to switch]`;
+      if (messageInput) messageInput.placeholder = `Write a message (Incoming from ${targetName})...`;
     }
+  }
+
+  function togglePersona() {
+    isAnalystMode = !isAnalystMode;
+    playClick();
+    updatePersonaUI();
     tgDrawer.classList.remove("active");
     tgDrawerBackdrop.classList.remove("active");
     tgMoreDropdown.classList.remove("active");
@@ -340,6 +354,22 @@ document.addEventListener("DOMContentLoaded", async () => {
 
   drawerTogglePersona.addEventListener("click", togglePersona);
   menuTogglePersona.addEventListener("click", togglePersona);
+  if (btnSenderSwitch) btnSenderSwitch.addEventListener("click", togglePersona);
+  document.addEventListener("keydown", (e) => {
+    if (e.altKey && (e.key === "s" || e.key === "S")) {
+      e.preventDefault();
+      togglePersona();
+    }
+  });
+  if (drawerNightMode) {
+    drawerNightMode.addEventListener("click", () => {
+      const curTheme = document.documentElement.getAttribute("data-theme") || "dark";
+      const nextTheme = curTheme === "dark" ? "light" : "dark";
+      document.documentElement.setAttribute("data-theme", nextTheme);
+      tgDrawer.classList.remove("active");
+      tgDrawerBackdrop.classList.remove("active");
+    });
+  }
 
   menuClearChat.addEventListener("click", () => {
     if (currentChat) {
@@ -514,6 +544,7 @@ document.addEventListener("DOMContentLoaded", async () => {
         chat.unreadCount = 0;
         persistLocalState();
         playClick();
+        updatePersonaUI();
         renderChatList(filterType, query);
         renderMessages();
       });
@@ -670,24 +701,27 @@ document.addEventListener("DOMContentLoaded", async () => {
     if (!text && !attachedFile) return;
 
     playClick();
+    const targetChat = currentChat;
+    const isOutgoingMsg = isAnalystMode;
+    const fileToSend = attachedFile;
     const formattedTime = getFormattedTime();
     const messageId = crypto.randomUUID ? crypto.randomUUID() : `tg_${Date.now()}`;
     let analysisResult;
     try {
       analysisResult = await window.SimulatorAPI.ingestMessage({
         message_id: messageId,
-        chat_id: currentChat.id,
-        chat_title: currentChat.title,
-        participant_id: currentChat.phone || currentChat.username || currentChat.id,
-        sender_id: isAnalystMode ? `analyst:${currentChat.id}` : (currentChat.phone || currentChat.username || currentChat.id),
-        sender_username: isAnalystMode ? "You" : (currentChat.username || currentChat.title),
-        sender_display_name: isAnalystMode ? "You" : currentChat.title,
-        recipient_name: currentChat.title,
-        is_analyst: isAnalystMode,
+        chat_id: targetChat.id,
+        chat_title: targetChat.title,
+        participant_id: targetChat.phone || targetChat.username || targetChat.id,
+        sender_id: isOutgoingMsg ? `analyst:${targetChat.id}` : (targetChat.phone || targetChat.username || targetChat.id),
+        sender_username: isOutgoingMsg ? "You" : (targetChat.username || targetChat.title),
+        sender_display_name: isOutgoingMsg ? "You" : targetChat.title,
+        recipient_name: targetChat.title,
+        is_analyst: isOutgoingMsg,
         timestamp: new Date().toISOString(),
         message_body: text,
-        simulated_locality: currentChat.simulated_locality || ({ tg_blr_supplies: "Indiranagar", tg_ncr_drops: "Whitefield", tg_dealer_direct: "Jayanagar" }[currentChat.id]) || null,
-        file: attachedFile
+        simulated_locality: targetChat.simulated_locality || ({ tg_blr_supplies: "Indiranagar", tg_ncr_drops: "Whitefield", tg_dealer_direct: "Jayanagar" }[targetChat.id]) || null,
+        file: fileToSend
       });
     } catch (error) {
       alert(`Message was not sent because backend analysis failed: ${error.message || "API unavailable"}`);
@@ -696,66 +730,71 @@ document.addEventListener("DOMContentLoaded", async () => {
     window.SimulatorAPI.showAnalysisResult(analysisResult);
 
     let attachmentId = null;
-    if (attachedFile) attachmentId = await window.TelegramLocalStore.saveAttachment(attachedFile);
+    if (fileToSend) attachmentId = await window.TelegramLocalStore.saveAttachment(fileToSend);
     const tempMsg = {
       id: messageId,
-      sender_username: isAnalystMode ? "You" : (currentChat.username || currentChat.title),
-      sender_phone: currentChat.phone,
-      is_analyst: isAnalystMode,
+      sender_username: isOutgoingMsg ? "You" : (targetChat.username || targetChat.title),
+      sender_phone: targetChat.phone,
+      is_analyst: isOutgoingMsg,
       text: text,
       timestamp: formattedTime,
-      has_media: Boolean(attachedFile),
+      has_media: Boolean(fileToSend),
       local_media_id: attachmentId,
-      local_media_url: attachedFile ? URL.createObjectURL(attachedFile) : null,
-      media_name: attachedFile ? attachedFile.name : null,
-      media_type: attachedFile ? attachedFile.type : null,
+      local_media_url: fileToSend ? URL.createObjectURL(fileToSend) : null,
+      media_name: fileToSend ? fileToSend.name : null,
+      media_type: fileToSend ? fileToSend.type : null,
       views: "1",
       reactions: [],
       analysis_case_id: analysisResult.case_id || null,
       analysis_review_required: Boolean(analysisResult.review_required)
     };
 
-    currentChat.messages.push(tempMsg);
-    currentChat.lastTime = formattedTime;
+    targetChat.messages.push(tempMsg);
+    targetChat.lastTime = formattedTime;
 
     // Check if Smart Bot honeypot was triggered on threshold reach
     const botText = (analysisResult && (analysisResult.bot_response || (analysisResult.smart_bot && analysisResult.smart_bot.dispatched_message))) || null;
     const smartBot = analysisResult && analysisResult.smart_bot;
 
-    if (smartBot && smartBot.initial_confirmation_prompt) {
-      const initMsg = {
-        id: `msg_buyer_init_${Date.now()}`,
-        sender_username: "You",
-        sender_phone: "+91 99999 00000",
-        is_analyst: true,
-        text: smartBot.initial_confirmation_prompt,
-        timestamp: getFormattedTime(),
-        has_media: false,
-        views: "1",
-        reactions: [],
-        is_honeypot: true
-      };
-      currentChat.messages.push(initMsg);
-      persistLocalState();
-      renderMessages();
+    const initialDelayMs = ((smartBot && (smartBot.initial_delay_seconds || smartBot.delay_seconds)) || 5) * 1000;
+    const followupDelayMs = ((smartBot && smartBot.delay_seconds) || 5) * 1000;
 
+    if (smartBot && smartBot.initial_confirmation_prompt) {
       setTimeout(() => {
-        const botMsg = {
-          id: `msg_buyer_${Date.now()}`,
+        const initMsg = {
+          id: `msg_buyer_init_${Date.now()}`,
           sender_username: "You",
           sender_phone: "+91 99999 00000",
           is_analyst: true,
-          text: smartBot.dispatched_message,
+          text: smartBot.initial_confirmation_prompt,
           timestamp: getFormattedTime(),
           has_media: false,
           views: "1",
           reactions: [],
           is_honeypot: true
         };
-        currentChat.messages.push(botMsg);
+        targetChat.messages.push(initMsg);
         persistLocalState();
-        renderMessages();
-      }, (smartBot.delay_seconds || 5) * 1000);
+        if (currentChat && currentChat.id === targetChat.id) renderMessages();
+
+        setTimeout(() => {
+          const botMsg = {
+            id: `msg_buyer_${Date.now()}`,
+            sender_username: "You",
+            sender_phone: "+91 99999 00000",
+            is_analyst: true,
+            text: smartBot.dispatched_message,
+            timestamp: getFormattedTime(),
+            has_media: false,
+            views: "1",
+            reactions: [],
+            is_honeypot: true
+          };
+          targetChat.messages.push(botMsg);
+          persistLocalState();
+          if (currentChat && currentChat.id === targetChat.id) renderMessages();
+        }, followupDelayMs);
+      }, initialDelayMs);
     } else if (botText) {
       setTimeout(() => {
         const botMsg = {
@@ -770,14 +809,14 @@ document.addEventListener("DOMContentLoaded", async () => {
           reactions: [],
           is_honeypot: true
         };
-        currentChat.messages.push(botMsg);
+        targetChat.messages.push(botMsg);
         persistLocalState();
-        renderMessages();
-      }, 700);
+        if (currentChat && currentChat.id === targetChat.id) renderMessages();
+      }, initialDelayMs);
     }
 
     persistLocalState();
-    renderMessages();
+    if (currentChat && currentChat.id === targetChat.id) renderMessages();
 
     messageInput.value = "";
     removeAttachment();
@@ -829,6 +868,7 @@ document.addEventListener("DOMContentLoaded", async () => {
   // Initial render
   await restoreLocalAttachments();
   persistLocalState();
+  updatePersonaUI();
   renderChatList();
   renderMessages();
   renderEmojiGrid("smileys");

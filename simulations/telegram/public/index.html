@@ -136,6 +136,11 @@
         </button>
         <input type="file" id="tgFileInput" accept="image/*,.pdf,.doc,.docx,.txt" style="display: none;">
 
+        <!-- Discreet Sender Switch Button (Toggle Target/Receiver vs Analyst/You) -->
+        <button type="button" class="tg-icon-btn" id="tgBtnSenderSwitch" title="Current: Incoming from Target/Contact [Alt+S to switch]" aria-label="Switch active sender">
+          <span id="tgSenderModeIndicator" style="font-size: 16px;">👤</span>
+        </button>
+
         <!-- Send Button -->
         <button type="button" class="tg-btn-send" id="tgBtnSend" title="Send (Enter)">
           <svg width="20" height="20" viewBox="0 0 24 24" fill="currentColor">
@@ -221,7 +226,6 @@
         <div class="form-group">
           <label class="form-label" for="createChatLocality">Simulated locality</label>
           <select class="form-select" id="createChatLocality"><option>Jayanagar</option><option>Indiranagar</option><option>Whitefield</option><option>Rajajinagar</option><option>Yelahanka</option><option>Vijayanagar</option></select>
-        </div>
         </div>
       </div>
       <div class="modal-footer">

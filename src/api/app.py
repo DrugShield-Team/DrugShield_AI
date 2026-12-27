@@ -101,7 +101,7 @@ class SimulationEvent(BaseModel):
 
 
 class SimulationStateResetRequest(BaseModel):
-    channel: Literal["telegram", "whatsapp"]
+    channel: Literal["instagram", "telegram", "whatsapp"]
     conversation_id: str = Field(min_length=1, max_length=160)
 
 
@@ -514,7 +514,9 @@ async def receive_simulation_event(
     # Strictly accumulate threat flags when the message is INCOMING from the target/seller
     # (i.e. not outgoing from the analyst/investigator)
     is_analyst_sender = str(event.sender_id).lower().startswith("analyst:")
-    target_entity_id = event.conversation_id if not is_analyst_sender else str(event.recipient_id)
+    # Scope entity keys by channel + conversation_id so simultaneous triggers
+    # across WhatsApp, Telegram, and Instagram never collide.
+    target_entity_id = f"{event.channel}:{event.conversation_id}"
 
     smart_bot_data = None
     state_res = None
@@ -539,11 +541,17 @@ async def receive_simulation_event(
         detected_slangs = list(analysis.get("text_analysis", {}).get("detected_slangs", []))
         text_lower = (event.text or "").lower()
         illicit_check_terms = [
-            "weed", "coke", "mdma", "chitta", "hash", "m-cat", "lsd", "stamps",
-            "pills", "score", "malana", "ganja", "charas", "cocaine", "ice",
-            "meth", "ketamine", "stuff"
+            "weed", "coke", "mdma", "chitta", "hash", "m-cat", "mcat", "meow meow",
+            "meow", "mephedrone", "lsd", "acid", "blotter", "stamps", "stamp",
+            "pills", "score", "malana", "ganja", "charas", "marijuana", "cannabis",
+            "cocaine", "ice", "meth", "heroin", "ecstasy", "molly", "shrooms",
+            "ketamine", "opium", "afeem", "brown sugar", "bhang", "xanax",
+            "alprazolam", "maal", "ghass", "ghas", "stuff",
         ]
-        found_terms = [t for t in illicit_check_terms if t in text_lower]
+        found_terms = [
+            t for t in illicit_check_terms
+            if re.search(rf"\b{re.escape(t)}\b", text_lower)
+        ]
         if found_terms:
             for t in found_terms:
                 if t not in detected_slangs:
@@ -557,7 +565,7 @@ async def receive_simulation_event(
             postgres_client.push_threat_record({
                 "id": event_id,
                 "platform": event.channel,
-                "timestamp": event.timestamp,
+                "timestamp": event.timestamp.isoformat(),
                 "sender_id": target_entity_id,
                 "message_text": event.text,
                 "threat_score": threat_score,
@@ -577,7 +585,7 @@ async def receive_simulation_event(
             neo4j_client.push_threat_record({
                 "id": event_id,
                 "platform": event.channel,
-                "timestamp": event.timestamp,
+                "timestamp": event.timestamp.isoformat(),
                 "sender_id": target_entity_id,
                 "message_text": event.text,
                 "threat_score": threat_score,
@@ -607,20 +615,36 @@ async def receive_simulation_event(
         }
         state_res = state_machine.evaluate_threat_event(threat_record)
         current_state = state_res.get("current_state")
+        # Simulation UIs render smart_bot directly from this HTTP response;
+        # the Node servers do not expose an /api/send callback route.
         sim_url = None
-        if event.channel == "whatsapp":
-            sim_url = "http://127.0.0.1:8090/api/send"
-        elif event.channel == "telegram":
-            sim_url = "http://127.0.0.1:8001/api/send"
 
         if current_state == STATE_ACTIVE_HONEYPOT_READY:
-            # 4th consecutive threat message threshold reached: engage smart bot & generate review case docket
+            # Collect all flagged substances accumulated across the 4 triggering messages
+            accumulated_items: List[str] = []
+            try:
+                entity_reasons = state_machine.get_entity_state(target_entity_id).get("flag_reasons", [])
+                for reason in entity_reasons:
+                    if isinstance(reason, str) and reason.startswith("Substances:"):
+                        for part in reason.split(":", 1)[1].split(","):
+                            item = part.strip()
+                            if item and item not in accumulated_items:
+                                accumulated_items.append(item)
+            except Exception:
+                pass
+            for slang in detected_slangs:
+                if slang and slang not in accumulated_items:
+                    accumulated_items.append(slang)
+
+            # 4th flagged message threshold reached: engage smart bot & ask price for one flagged item
             smart_bot_data = buyer_bot.engage_target(
                 entity_id=target_entity_id,
                 chat_id=event.conversation_id,
                 platform=event.channel,
                 simulation_post_url=sim_url,
                 message_text=event.text,
+                ask_price_first=True,
+                flagged_items=accumulated_items,
             )
             # Retain the conversation identity with its token for later report lookup.
             if smart_bot_data:
@@ -646,10 +670,19 @@ async def receive_simulation_event(
                 await dispatch_manager.broadcast_alert({
                     "event": "THREAT_THRESHOLD_BREACHED",
                     "entity_id": target_entity_id,
+                    "conversation_id": event.conversation_id,
                     "channel": event.channel,
+                    "sender_display_name": event.sender_display_name,
+                    "flag_count": state_res.get("flag_count", 4),
+                    "threshold_required": state_res.get("threshold_required", 4),
                     "threat_score": threat_score,
+                    "simulated_locality": event.simulated_locality,
+                    "jurisdiction": _resolve_simulated_station(event.simulated_locality),
+                    "message_text": event.text,
                     "tracking_token": smart_bot_data.get("tracking_token") if smart_bot_data else None,
+                    "invoice_url": smart_bot_data.get("invoice_url") if smart_bot_data else None,
                     "case_id": case_id,
+                    "timestamp": event.timestamp.isoformat(),
                 })
             except Exception as e:
                 logger.debug(f"Could not broadcast threshold alert: {e}")
@@ -732,6 +765,8 @@ async def receive_simulation_event(
                 "recipient_id": event.recipient_id,
                 "recipient_display_name": event.recipient_display_name,
                 "message_text": event.text,
+                "simulated_locality": event.simulated_locality,
+                "jurisdiction": jurisdiction,
                 "review_required": True,
                 "reason_count": len(policy.get("reasons", [])),
             },
@@ -792,7 +827,11 @@ def reset_simulation_threshold(
     _: Principal = Depends(optional_simulation_user),
 ) -> Dict[str, Any]:
     """Start a fresh threshold count for one chat when its simulation page reloads."""
-    state = state_machine.reset_entity(payload.conversation_id)
+    scoped_entity_id = f"{payload.channel}:{payload.conversation_id}"
+    state = state_machine.reset_entity(scoped_entity_id)
+    buyer_bot.sessions.pop(scoped_entity_id, None)
+    # Also clear any legacy unscoped entry matching conversation_id
+    state_machine.reset_entity(payload.conversation_id)
     buyer_bot.sessions.pop(payload.conversation_id, None)
     return {"status": "reset", "channel": payload.channel, **state}
 

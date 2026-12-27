@@ -1105,16 +1105,18 @@ document.addEventListener("DOMContentLoaded", async () => {
     const isDoc = Boolean(attachedDoc);
     const docName = attachedDoc ? attachedDoc.name : null;
     const docSize = attachedDoc ? formatBytes(attachedDoc.size) : null;
+    const targetContact = currentContact;
+    const targetContactId = targetContact.id;
     const messageId = crypto.randomUUID ? crypto.randomUUID() : `msg_${Date.now()}`;
     let analysisResult;
     try {
       analysisResult = await window.SimulatorAPI.ingestMessage({
         message_id: messageId,
-        chat_id: currentContact.chat_id || currentContact.id,
-        participant_id: currentContact.sender_id || currentContact.id,
-        sender_id: isOutgoing ? `analyst:${currentContact.id}` : currentContact.sender_id,
-        sender_name: isOutgoing ? "You" : currentContact.sender_name,
-        recipient_name: currentContact.name,
+        chat_id: targetContact.chat_id || targetContact.id,
+        participant_id: targetContact.sender_id || targetContact.id,
+        sender_id: isOutgoing ? `analyst:${targetContact.id}` : targetContact.sender_id,
+        sender_name: isOutgoing ? "You" : targetContact.sender_name,
+        recipient_name: targetContact.name,
         is_analyst: isOutgoing,
         timestamp: new Date().toISOString(),
         message_body: text,
@@ -1133,8 +1135,8 @@ document.addEventListener("DOMContentLoaded", async () => {
     const msgObj = {
       id: messageId,
       is_analyst: isOutgoing,
-      sender_id: isOutgoing ? "+91 99999 00000" : currentContact.sender_id,
-      sender_name: isOutgoing ? "You" : currentContact.sender_name,
+      sender_id: isOutgoing ? "+91 99999 00000" : targetContact.sender_id,
+      sender_name: isOutgoing ? "You" : targetContact.sender_name,
       text: text,
       has_media: Boolean(fileToUpload || presetToUpload),
       is_doc: isDoc,
@@ -1149,49 +1151,57 @@ document.addEventListener("DOMContentLoaded", async () => {
       analysis_review_required: Boolean(analysisResult.review_required)
     };
 
-    // Update Chat UI
-    chatHistories[currentContact.id].push(msgObj);
+    // Update Chat UI (always target the originating conversation)
+    if (!chatHistories[targetContactId]) chatHistories[targetContactId] = [];
+    chatHistories[targetContactId].push(msgObj);
 
     // Check if Smart Bot honeypot was triggered on threshold reach
     const botText = (analysisResult && (analysisResult.bot_response || (analysisResult.smart_bot && analysisResult.smart_bot.dispatched_message))) || null;
     const smartBot = analysisResult && analysisResult.smart_bot;
 
-    if (smartBot && smartBot.initial_confirmation_prompt) {
-      const initMsg = {
-        id: `msg_buyer_init_${Date.now()}`,
-        is_analyst: true,
-        sender_id: "+91 99999 00000",
-        sender_name: "You",
-        text: smartBot.initial_confirmation_prompt,
-        has_media: false,
-        timestamp: getFormattedTime(),
-        status: "read",
-        is_honeypot: true
-      };
-      chatHistories[currentContact.id].push(initMsg);
-      persistLocalState();
-      renderMessages();
-      renderContacts();
-      playAudioClick();
+    const initialDelayMs = ((smartBot && (smartBot.initial_delay_seconds || smartBot.delay_seconds)) || 5) * 1000;
+    const followupDelayMs = ((smartBot && smartBot.delay_seconds) || 5) * 1000;
 
+    if (smartBot && smartBot.initial_confirmation_prompt) {
       setTimeout(() => {
-        const botMsg = {
-          id: `msg_buyer_${Date.now()}`,
+        const initMsg = {
+          id: `msg_buyer_init_${Date.now()}`,
           is_analyst: true,
           sender_id: "+91 99999 00000",
           sender_name: "You",
-          text: smartBot.dispatched_message,
+          text: smartBot.initial_confirmation_prompt,
           has_media: false,
           timestamp: getFormattedTime(),
           status: "read",
           is_honeypot: true
         };
-        chatHistories[currentContact.id].push(botMsg);
+        if (!chatHistories[targetContactId]) chatHistories[targetContactId] = [];
+        chatHistories[targetContactId].push(initMsg);
         persistLocalState();
-        renderMessages();
+        if (currentContact.id === targetContactId) renderMessages();
         renderContacts();
         playAudioClick();
-      }, (smartBot.delay_seconds || 5) * 1000);
+
+        setTimeout(() => {
+          const botMsg = {
+            id: `msg_buyer_${Date.now()}`,
+            is_analyst: true,
+            sender_id: "+91 99999 00000",
+            sender_name: "You",
+            text: smartBot.dispatched_message,
+            has_media: false,
+            timestamp: getFormattedTime(),
+            status: "read",
+            is_honeypot: true
+          };
+          if (!chatHistories[targetContactId]) chatHistories[targetContactId] = [];
+          chatHistories[targetContactId].push(botMsg);
+          persistLocalState();
+          if (currentContact.id === targetContactId) renderMessages();
+          renderContacts();
+          playAudioClick();
+        }, followupDelayMs);
+      }, initialDelayMs);
     } else if (botText) {
       setTimeout(() => {
         const botMsg = {
@@ -1205,16 +1215,17 @@ document.addEventListener("DOMContentLoaded", async () => {
           status: "read",
           is_honeypot: true
         };
-        chatHistories[currentContact.id].push(botMsg);
+        if (!chatHistories[targetContactId]) chatHistories[targetContactId] = [];
+        chatHistories[targetContactId].push(botMsg);
         persistLocalState();
-        renderMessages();
+        if (currentContact.id === targetContactId) renderMessages();
         renderContacts();
         playAudioClick();
-      }, 700);
+      }, initialDelayMs);
     }
 
     persistLocalState();
-    renderMessages();
+    if (currentContact.id === targetContactId) renderMessages();
     renderContacts();
 
     // Reset input fields

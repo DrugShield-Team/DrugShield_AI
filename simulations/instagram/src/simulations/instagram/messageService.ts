@@ -51,7 +51,10 @@ export type AnalysisSubmissionResult = {
     tracking_token?: string;
     turn_count?: number;
     initial_confirmation_prompt?: string;
+    initial_delay_seconds?: number;
     delay_seconds?: number;
+    quoted_amount?: number | null;
+    requested_grams?: number;
   } | null;
 };
 
@@ -148,6 +151,18 @@ export function createStarterConversations(): Conversation[] {
   ];
 }
 
+
+export async function resetConversationThreshold(conversationId: string): Promise<void> {
+  try {
+    await fetch(`${ANALYSIS_API}/api/v1/simulation-state/reset`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ channel: 'instagram', conversation_id: conversationId }),
+    });
+  } catch {
+    // Non-fatal if backend is unreachable during local reset
+  }
+}
 
 export function clearLocalData(): void {
   try {

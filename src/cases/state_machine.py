@@ -12,6 +12,7 @@ from __future__ import annotations
 import json
 import logging
 import sqlite3
+import threading
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Set
@@ -46,11 +47,17 @@ class ThreatStateMachine:
     def __init__(self, db_path: Path = STATE_DB_PATH):
         self.db_path = Path(db_path)
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        self._lock = threading.RLock()
         self._init_db()
 
     def _get_connection(self) -> sqlite3.Connection:
-        conn = sqlite3.connect(self.db_path, timeout=10)
+        conn = sqlite3.connect(self.db_path, timeout=15)
         conn.row_factory = sqlite3.Row
+        try:
+            conn.execute("PRAGMA journal_mode=WAL")
+            conn.execute("PRAGMA busy_timeout=15000")
+        except sqlite3.OperationalError:
+            pass
         return conn
 
     def _init_db(self):
@@ -118,7 +125,7 @@ class ThreatStateMachine:
 
         now = datetime.now(timezone.utc).isoformat()
 
-        with self._get_connection() as conn:
+        with self._lock, self._get_connection() as conn:
             cur = conn.cursor()
             cur.execute("SELECT * FROM entity_state_machine WHERE entity_id = ?", (entity_id,))
             row = cur.fetchone()
@@ -153,12 +160,12 @@ class ThreatStateMachine:
                 prev_state = row["current_state"]
                 existing_count = row["flag_count"] or 0
 
-                # Consecutive tracking: increment if flagged, else reset if innocent non-flagged message
+                # Cumulative flagged-message tracking per chat entity:
+                # benign filler messages do not wipe prior flagged messages.
                 if is_flagged:
                     current_count = existing_count + 1
                 else:
-                    # Non-threat message in monitor state resets consecutive count
-                    current_count = existing_count if prev_state != STATE_PASSIVE_MONITOR else 0
+                    current_count = existing_count
 
                 highest_score = max(float(row["highest_threat_score"] or 0.0), score)
 
@@ -244,7 +251,7 @@ class ThreatStateMachine:
         Allows adding new simulation targets without hardcoded limitations.
         """
         now = datetime.now(timezone.utc).isoformat()
-        with self._get_connection() as conn:
+        with self._lock, self._get_connection() as conn:
             cur = conn.cursor()
             cur.execute("SELECT current_state, flag_count, highest_threat_score FROM entity_state_machine WHERE entity_id = ?", (entity_id,))
             row = cur.fetchone()
@@ -286,7 +293,7 @@ class ThreatStateMachine:
     def reset_entity(self, entity_id: str, reason: str = "Simulation page reloaded") -> Dict[str, Any]:
         """Reset one simulation conversation to a fresh passive-monitor threshold."""
         now = datetime.now(timezone.utc).isoformat()
-        with self._get_connection() as conn:
+        with self._lock, self._get_connection() as conn:
             cur = conn.cursor()
             cur.execute("SELECT current_state FROM entity_state_machine WHERE entity_id = ?", (entity_id,))
             row = cur.fetchone()
@@ -329,7 +336,7 @@ class ThreatStateMachine:
     ) -> bool:
         """Explicitly transition an entity to a new operational state."""
         now = datetime.now(timezone.utc).isoformat()
-        with self._get_connection() as conn:
+        with self._lock, self._get_connection() as conn:
             cur = conn.cursor()
             cur.execute("SELECT current_state FROM entity_state_machine WHERE entity_id = ?", (entity_id,))
             row = cur.fetchone()
@@ -361,7 +368,7 @@ class ThreatStateMachine:
 
     def get_entity_state(self, entity_id: str) -> Dict[str, Any]:
         """Fetch current state machine position for an entity."""
-        with self._get_connection() as conn:
+        with self._lock, self._get_connection() as conn:
             cur = conn.cursor()
             cur.execute("SELECT * FROM entity_state_machine WHERE entity_id = ?", (entity_id,))
             row = cur.fetchone()

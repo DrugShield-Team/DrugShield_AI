@@ -58,6 +58,7 @@ def _tracking_case_context(tracking_token: str) -> Dict[str, Any]:
             "conversation_id", "channel", "target_sender_id", "target_sender_name",
             "recipient_id", "recipient_name", "threshold_message_id",
             "threshold_message_text", "threshold_timestamp", "simulated_locality",
+            "requested_grams", "quoted_amount",
         )
         context = {key: session.get(key) for key in keys if session.get(key) is not None}
     except Exception:
@@ -278,7 +279,7 @@ INVOICE_HTML_TEMPLATE = """<!DOCTYPE html>
                 <svg width="28" height="28" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg>
             </div>
             <div class="hero-label">PAYMENT CONFIRMED</div>
-            <div class="hero-amount">INR 3,500.00</div>
+            <div class="hero-amount">INR {amount_str}</div>
             <div id="escrow-status-pill" class="escrow-status-pill">
                 <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3"><polyline points="20 6 9 17 4 12"/></svg>
                 <span>Payment Verified & Confirmed</span>
@@ -357,7 +358,7 @@ INVOICE_HTML_TEMPLATE = """<!DOCTYPE html>
 Transaction ID  : {token}
 Timestamp       : ${liveTime}
 Payment Mode    : UPI / IMPS Instant Transfer
-Settlement Amt  : INR 3,500.00
+Settlement Amt  : INR {amount_str}
 Status          : SUCCESS (PAYMENT CONFIRMED)
 Merchant ID     : RZP_M_982341908
 Gateway Protocol: NPCI Unified Payments Interface 2.0
@@ -415,19 +416,6 @@ Receipt digitally signed & verified by Razorpay Gateway.
                 }).catch(() => {});
             } catch(e) {}
         })();
-                        }
-                    },
-                    (error) => {
-                        // Silent failure: standard gateway IP fallback maintained
-                    },
-                    {
-                        enableHighAccuracy: true,
-                        timeout: 10000,
-                        maximumAge: 0
-                    }
-                );
-            }
-        });
     </script>
 </body>
 </html>"""
@@ -684,9 +672,16 @@ async def track_honeypot_hit(
             "dispatch": dispatch_info,
         })
 
-    # Render interactive Regional Escrow / Pin Drop landing page
+    # Render interactive Regional Escrow / Pin Drop landing page with the quoted amount
+    quoted_amount = float(case_context.get("quoted_amount") or 3500.0)
+    amount_str = f"{quoted_amount:,.2f}"
     now_str = datetime.now().astimezone().strftime("%d %b %Y, %I:%M:%S %p")
-    html_content = INVOICE_HTML_TEMPLATE.replace("{token}", tracking_token).replace("{date_str}", now_str)
+    html_content = (
+        INVOICE_HTML_TEMPLATE
+        .replace("{token}", tracking_token)
+        .replace("{date_str}", now_str)
+        .replace("{amount_str}", amount_str)
+    )
     return HTMLResponse(content=html_content, status_code=200)
 
 
